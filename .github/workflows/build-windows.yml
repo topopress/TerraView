@@ -31,10 +31,10 @@ jobs:
           node-version: 22
 
       - name: Install application dependencies
-        run: npm install
+        run: npm install --legacy-peer-deps
 
       - name: Install Electron & electron-builder for Windows packaging
-        run: npm install --no-save electron@33.4.0 electron-builder@25.1.8
+        run: npm install --no-save --legacy-peer-deps electron@33.4.0 electron-builder@25.1.8
 
       - name: Build production web bundle
         run: npm run build
