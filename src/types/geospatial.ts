@@ -22,7 +22,7 @@ export interface SpatialReferenceInfo {
 export interface ModelLayerMeta {
   id: string;
   name: string;
-  format: 'slpk' | 'glb' | 'gltf' | 'obj' | 'demo';
+  format: 'slpk' | 'glb' | 'gltf' | 'obj';
   visible: boolean;
   opacity: number;
   verticalOffset: number;
@@ -240,6 +240,7 @@ export interface DesktopAPI {
   isElectron: boolean;
   platform: string;
   openFilesDialog: () => Promise<string[]>;
+  saveProjectDialog?: (defaultName: string, bytes: Uint8Array) => Promise<string | null>;
   readFile: (filePath: string) => Promise<{ name: string; size: number; bytes: Uint8Array }>;
   getLaunchFiles: () => Promise<string[]>;
   onOpenFiles: (callback: (paths: string[]) => void) => () => void;

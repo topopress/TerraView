@@ -24,12 +24,6 @@ import type {
 } from './types/geospatial';
 import { GeospatialViewport, type GeospatialViewportHandle } from './components/GeospatialViewport';
 import { BottomControlDock } from './components/BottomControlDock';
-import {
-  DEMO_WORLD_ORIGIN,
-  buildDemoGeospatialScene,
-  generateSampleKmzBytes,
-  generateSampleSlpkBytes,
-} from './geospatial/sampleDataset';
 import { parseSlpkFile } from './parsers/slpkParser';
 import { parseKmlOrKmzFile } from './parsers/kmlParser';
 import { parseStandard3DModel } from './parsers/modelLoader';
@@ -46,6 +40,12 @@ import {
   exportProfileToPdf,
   type ProfileExportTheme,
 } from './scene/profileExporter';
+import {
+  deserializeProjectFromZip,
+  sanitizeProjectFilename,
+  serializeProjectToZip,
+  type ModelSourceAsset,
+} from './scene/projectSerializer';
 import { formatActiveCrsLabel, formatLat, formatLon } from './geospatial/geoMath';
 
 interface ToastMessage {
@@ -56,9 +56,13 @@ interface ToastMessage {
 export default function App() {
   const viewportRef = useRef<GeospatialViewportHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
   const modelObjectsRef = useRef<Map<string, THREE.Group>>(new Map());
+  const modelSourcesRef = useRef<Map<string, ModelSourceAsset>>(new Map());
 
-  const [worldOrigin, setWorldOrigin] = useState<GeoPoint>(DEMO_WORLD_ORIGIN);
+  const [projectName, setProjectName] = useState('Untitled Project');
+  const [isSavingProject, setIsSavingProject] = useState(false);
+  const [worldOrigin, setWorldOrigin] = useState<GeoPoint>({ lat: 0, lon: 0, alt: 0 });
   const [modelLayers, setModelLayers] = useState<ModelLayerMeta[]>([]);
   const [kmlLayers, setKmlLayers] = useState<KmlLayerMeta[]>([]);
 
@@ -139,31 +143,6 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  // Load realistic georeferenced demo site on initial mount
-  const loadDemoScene = useCallback(() => {
-    // Clean up existing model objects
-    for (const obj of modelObjectsRef.current.values()) {
-      disposeObject3D(obj);
-    }
-    modelObjectsRef.current.clear();
-
-    const bundle = buildDemoGeospatialScene();
-    modelObjectsRef.current.set(bundle.modelMeta.id, bundle.modelGroup);
-    setWorldOrigin(DEMO_WORLD_ORIGIN);
-    setModelLayers([bundle.modelMeta]);
-    setKmlLayers(bundle.kmlLayers);
-    viewportRef.current?.clearMeasurement();
-    setMeasureMode(false);
-
-    window.setTimeout(() => {
-      viewportRef.current?.setCameraPreset('perspective');
-    }, 60);
-  }, []);
-
-  useEffect(() => {
-    loadDemoScene();
-  }, [loadDemoScene]);
-
   // Real-time preview playback loop for interpolated camera keyframes
   useEffect(() => {
     if (!isPreviewPlaying) return;
@@ -234,9 +213,20 @@ export default function App() {
     ]);
   }, [modelLayers, videoExportProgress]);
 
-  // Keyboard shortcuts: 'H' toggles HUD, 'K' captures keyframe on Video tab, 'Enter' finishes geometry, 'Escape' cancels active tool
+  // Keyboard shortcuts: Ctrl/Cmd+S saves project, F7 toggles Geodetic Grid, 'H' toggles HUD, 'K' captures keyframe on Video tab, 'Enter' finishes geometry, 'Escape' cancels active tool
+  const saveProjectHandlerRef = useRef<() => void>(() => {});
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+        ev.preventDefault();
+        saveProjectHandlerRef.current();
+        return;
+      }
+      if (ev.key === 'F7') {
+        ev.preventDefault();
+        setShowGrid((prev) => !prev);
+        return;
+      }
       const target = ev.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
       if (ev.key === 'h' || ev.key === 'H') {
@@ -293,30 +283,398 @@ export default function App() {
     handleAddKeyframe,
   ]);
 
+  // Load a complete .terraslpk project archive (layers, geometry, profile, keyframes, CRS, camera)
+  const loadProjectFromBytes = useCallback(
+    async (fileName: string, bytes: Uint8Array) => {
+      setIsLoadingFiles(true);
+      setIsPreviewPlaying(false);
+      setAutoOrbit(false);
+      setMeasureMode(false);
+      setProfileDrawMode(false);
+      setProfilePointMode(false);
+      setGeometryDrawTool('none');
+      setDraftGeometryVertices([]);
+
+      try {
+        const { project, modelAssets } = await deserializeProjectFromZip(bytes);
+
+        // Dispose existing 3D model scene graphs before loading project assets
+        for (const obj of modelObjectsRef.current.values()) {
+          disposeObject3D(obj);
+        }
+        modelObjectsRef.current.clear();
+        modelSourcesRef.current.clear();
+
+        const restoredModels: ModelLayerMeta[] = [];
+        const modelWarnings: string[] = [];
+
+        for (const entry of project.models ?? []) {
+          const assetBytes = modelAssets.get(entry.meta.id);
+          if (!assetBytes) {
+            modelWarnings.push(`Missing asset data for "${entry.meta.name}".`);
+            continue;
+          }
+          const lower = entry.sourceFileName.toLowerCase();
+          try {
+            if (lower.endsWith('.slpk') || entry.meta.format === 'slpk') {
+              const { result } = await parseSlpkFile(
+                entry.sourceFileName,
+                assetBytes,
+                project.worldOrigin,
+              );
+              const restoredMeta: ModelLayerMeta = {
+                ...result.meta,
+                id: entry.meta.id,
+                name: entry.meta.name,
+                visible: entry.meta.visible,
+                opacity: entry.meta.opacity,
+                verticalOffset: entry.meta.verticalOffset,
+                wireframe: entry.meta.wireframe,
+              };
+              modelObjectsRef.current.set(restoredMeta.id, result.group);
+              modelSourcesRef.current.set(restoredMeta.id, {
+                fileName: entry.sourceFileName,
+                bytes: assetBytes,
+              });
+              restoredModels.push(restoredMeta);
+            } else {
+              const parsed = await parseStandard3DModel(
+                entry.sourceFileName,
+                assetBytes,
+                project.worldOrigin,
+              );
+              const restoredMeta: ModelLayerMeta = {
+                ...parsed.meta,
+                id: entry.meta.id,
+                name: entry.meta.name,
+                visible: entry.meta.visible,
+                opacity: entry.meta.opacity,
+                verticalOffset: entry.meta.verticalOffset,
+                wireframe: entry.meta.wireframe,
+              };
+              modelObjectsRef.current.set(restoredMeta.id, parsed.group);
+              modelSourcesRef.current.set(restoredMeta.id, {
+                fileName: entry.sourceFileName,
+                bytes: assetBytes,
+              });
+              restoredModels.push(restoredMeta);
+            }
+          } catch (err) {
+            modelWarnings.push(
+              `${entry.meta.name}: ${err instanceof Error ? err.message : 'failed to restore.'}`,
+            );
+          }
+        }
+
+        const fallbackName = fileName.replace(/\.terraslpk$/i, '') || 'Untitled Project';
+        const restoredName = project.projectName?.trim() || fallbackName;
+        const restoredKmls = project.kmlLayers ?? [];
+        const restoredGeometry = project.geometryFeatures ?? [];
+        const restoredKeyframes = project.video?.keyframes ?? [];
+
+        setProjectName(restoredName);
+        setWorldOrigin(project.worldOrigin ?? { lat: 0, lon: 0, alt: 0 });
+        setActiveCrs(project.activeCrs ?? { kind: 'wgs84' });
+        setElevationUnit(project.elevationUnit ?? 'm');
+        setVerticalExaggeration(project.verticalExaggeration ?? 1.0);
+        setShowGrid(project.showGrid ?? true);
+        setAutoOrbitSpeed(project.autoOrbitSpeed ?? 15);
+        setAutoOrbitReverse(project.autoOrbitReverse ?? false);
+
+        setModelLayers(restoredModels);
+        setKmlLayers(restoredKmls);
+        setGeometryFeatures(restoredGeometry);
+        setHighlightedGeometryId(null);
+        setFocusGeometryId(null);
+
+        setCameraKeyframes(restoredKeyframes);
+        setShowCameraPath(project.video?.showCameraPath ?? true);
+        setCameraInterpolation(project.video?.interpolation ?? 'smooth');
+        setCameraPathLoop(project.video?.loop ?? false);
+        setVideoTimingMode(project.video?.timingMode ?? 'even');
+        setOverallVideoDuration(project.video?.overallDuration ?? 12);
+        setVideoResolution(project.video?.resolution ?? '1080p');
+        setVideoFps(project.video?.fps ?? 30);
+        setPreviewTimeSec(0);
+
+        setProfileTitle(project.profile?.title ?? '3D Elevation Profile');
+        setProfileSampleCount(project.profile?.sampleCount ?? 200);
+        setProfileExportTheme(project.profile?.exportTheme ?? 'light');
+        setHighlightedProfilePointId(null);
+        setFocusProfilePointId(null);
+        viewportRef.current?.clearMeasurement();
+
+        // Wait for React to commit restored models into Three.js modelsRoot before rebuilding profile & camera
+        window.setTimeout(() => {
+          if (project.profile && project.profile.vertices.length >= 2) {
+            viewportRef.current?.setProfileVertices(project.profile.vertices);
+            setProfileAnnotations(project.profile.annotations ?? []);
+          } else {
+            viewportRef.current?.clearProfile();
+            setProfileAnnotations([]);
+          }
+
+          if (project.camera) {
+            viewportRef.current?.setCameraPose(
+              project.camera.position,
+              project.camera.target,
+              project.camera.fov,
+            );
+          } else if (restoredModels.length > 0) {
+            viewportRef.current?.focusModelById(restoredModels[0].id);
+          } else if (restoredKmls.length > 0) {
+            viewportRef.current?.focusBounds(restoredKmls[0].bounds);
+          }
+        }, 140);
+
+        const parts: string[] = [];
+        if (restoredModels.length > 0) {
+          parts.push(`${restoredModels.length} model${restoredModels.length === 1 ? '' : 's'}`);
+        }
+        if (restoredKmls.length > 0) {
+          parts.push(`${restoredKmls.length} KML overlay${restoredKmls.length === 1 ? '' : 's'}`);
+        }
+        if (restoredGeometry.length > 0) {
+          parts.push(`${restoredGeometry.length} geometry`);
+        }
+        if (project.profile && project.profile.vertices.length >= 2) {
+          parts.push('3D profile');
+        }
+        if (restoredKeyframes.length > 0) {
+          parts.push(`${restoredKeyframes.length} keyframe${restoredKeyframes.length === 1 ? '' : 's'}`);
+        }
+
+        if (modelWarnings.length > 0) {
+          showToast(
+            'error',
+            `Opened "${restoredName}" with warnings: ${modelWarnings.join(' ')}`,
+          );
+        } else {
+          showToast(
+            'info',
+            `Opened project "${restoredName}"${parts.length > 0 ? ` (${parts.join(', ')})` : ''}.`,
+          );
+        }
+        setActiveTab('layers');
+        setDockCollapsed(false);
+      } catch (err) {
+        showToast(
+          'error',
+          err instanceof Error ? err.message : 'Failed to open TerraSLPK project file.',
+        );
+      } finally {
+        setIsLoadingFiles(false);
+      }
+    },
+    [showToast],
+  );
+
+  // Save current workspace into a self-contained .terraslpk project archive
+  const handleSaveProject = useCallback(async () => {
+    if (isSavingProject || videoExportProgress?.active) return;
+    setIsSavingProject(true);
+    try {
+      const cam = viewportRef.current?.captureCurrentCamera();
+      const profileVerts = viewportRef.current?.getProfileVertices() ?? [];
+
+      const zipBytes = await serializeProjectToZip({
+        projectName,
+        worldOrigin,
+        activeCrs,
+        elevationUnit,
+        verticalExaggeration,
+        showGrid,
+        autoOrbitSpeed,
+        autoOrbitReverse,
+        camera: cam
+          ? { position: cam.position, target: cam.target, fov: cam.fov }
+          : null,
+        modelLayers,
+        modelSources: modelSourcesRef.current,
+        kmlLayers,
+        geometryFeatures,
+        profile:
+          profileVerts.length >= 2
+            ? {
+                title: profileTitle,
+                sampleCount: profileSampleCount,
+                exportTheme: profileExportTheme,
+                vertices: profileVerts,
+                annotations: profileAnnotations,
+              }
+            : null,
+        video: {
+          keyframes: cameraKeyframes,
+          showCameraPath,
+          interpolation: cameraInterpolation,
+          loop: cameraPathLoop,
+          timingMode: videoTimingMode,
+          overallDuration: overallVideoDuration,
+          resolution: videoResolution,
+          fps: videoFps,
+        },
+      });
+
+      const defaultFileName = sanitizeProjectFilename(projectName);
+
+      if (window.desktopAPI?.saveProjectDialog) {
+        const savedPath = await window.desktopAPI.saveProjectDialog(defaultFileName, zipBytes);
+        if (!savedPath) {
+          return;
+        }
+        const savedBase = savedPath.split(/[/\\]/).pop() ?? defaultFileName;
+        showToast(
+          'info',
+          `Saved project ${savedBase} (${(zipBytes.byteLength / (1024 * 1024)).toFixed(2)} MB).`,
+        );
+      } else {
+        const copy = new Uint8Array(zipBytes.byteLength);
+        copy.set(zipBytes);
+        const blob = new Blob([copy], { type: 'application/zip' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = defaultFileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+        showToast(
+          'info',
+          `Saved project ${defaultFileName} (${(zipBytes.byteLength / (1024 * 1024)).toFixed(2)} MB).`,
+        );
+      }
+    } catch (err) {
+      showToast(
+        'error',
+        err instanceof Error ? err.message : 'Failed to save TerraSLPK project file.',
+      );
+    } finally {
+      setIsSavingProject(false);
+    }
+  }, [
+    isSavingProject,
+    videoExportProgress?.active,
+    projectName,
+    worldOrigin,
+    activeCrs,
+    elevationUnit,
+    verticalExaggeration,
+    showGrid,
+    autoOrbitSpeed,
+    autoOrbitReverse,
+    modelLayers,
+    kmlLayers,
+    geometryFeatures,
+    profileTitle,
+    profileSampleCount,
+    profileExportTheme,
+    profileAnnotations,
+    cameraKeyframes,
+    showCameraPath,
+    cameraInterpolation,
+    cameraPathLoop,
+    videoTimingMode,
+    overallVideoDuration,
+    videoResolution,
+    videoFps,
+    showToast,
+  ]);
+  saveProjectHandlerRef.current = handleSaveProject;
+
+  const handleOpenProjectClick = useCallback(async () => {
+    if (window.desktopAPI?.isElectron) {
+      const paths = await window.desktopAPI.openFilesDialog();
+      if (paths.length === 0) return;
+      const projPath = paths.find((p) => p.toLowerCase().endsWith('.terraslpk')) ?? paths[0];
+      try {
+        const data = await window.desktopAPI.readFile(projPath);
+        if (data.name.toLowerCase().endsWith('.terraslpk')) {
+          await loadProjectFromBytes(data.name, new Uint8Array(data.bytes));
+        } else {
+          showToast('error', 'Please select a .terraslpk project file.');
+        }
+      } catch (err) {
+        showToast('error', err instanceof Error ? err.message : 'Unable to read project file.');
+      }
+      return;
+    }
+    projectFileInputRef.current?.click();
+  }, [loadProjectFromBytes, showToast]);
+
+  const handleProjectFileInputChange = async (ev: React.ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = '';
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    await loadProjectFromBytes(file.name, new Uint8Array(buf));
+  };
+
+  const handleNewProject = useCallback(() => {
+    if (videoExportProgress?.active) return;
+    for (const obj of modelObjectsRef.current.values()) {
+      disposeObject3D(obj);
+    }
+    modelObjectsRef.current.clear();
+    modelSourcesRef.current.clear();
+
+    setProjectName('Untitled Project');
+    setWorldOrigin({ lat: 0, lon: 0, alt: 0 });
+    setActiveCrs({ kind: 'wgs84' });
+    setVerticalExaggeration(1.0);
+    setShowGrid(true);
+    setAutoOrbit(false);
+    setModelLayers([]);
+    setKmlLayers([]);
+    setGeometryFeatures([]);
+    setDraftGeometryVertices([]);
+    setGeometryDrawTool('none');
+    setHighlightedGeometryId(null);
+    setFocusGeometryId(null);
+    setProfileDrawMode(false);
+    setProfilePointMode(false);
+    setProfileData(null);
+    setProfileVertexCount(0);
+    setProfileAnnotations([]);
+    setProfileTitle('3D Elevation Profile');
+    setHighlightedProfilePointId(null);
+    setFocusProfilePointId(null);
+    setCameraKeyframes([]);
+    setIsPreviewPlaying(false);
+    setPreviewTimeSec(0);
+    setMeasureMode(false);
+    viewportRef.current?.clearMeasurement();
+    viewportRef.current?.clearProfile();
+    showToast('info', 'Started a new empty project.');
+  }, [videoExportProgress?.active, showToast]);
+
   // Process imported binary buffers (from web file picker, drag-and-drop, or Electron native dialog)
   const importFileEntries = useCallback(
     async (files: { name: string; bytes: Uint8Array }[]) => {
       if (files.length === 0) return;
+
+      // If a .terraslpk project file is dropped or selected, load the full project
+      const projectEntry = files.find((f) => f.name.toLowerCase().endsWith('.terraslpk'));
+      if (projectEntry) {
+        await loadProjectFromBytes(projectEntry.name, projectEntry.bytes);
+        return;
+      }
+
       setIsLoadingFiles(true);
 
-      let currentOrigin: GeoPoint | null =
-        modelLayers.length > 0 && !(modelLayers.length === 1 && modelLayers[0].format === 'demo')
-          ? worldOrigin
-          : null;
+      const hasExistingLayers = modelLayers.length > 0 || kmlLayers.length > 0;
+      let currentOrigin: GeoPoint | null = hasExistingLayers ? worldOrigin : null;
 
       const addedModels: ModelLayerMeta[] = [];
       const addedKmls: KmlLayerMeta[] = [];
       const errors: string[] = [];
 
-      // Sort so .slpk / 3D models establish geolocation origin before KML/KMZ overlays if replacing demo
+      // Sort so .slpk / 3D models establish geolocation origin before KML/KMZ overlays
       const sorted = [...files].sort((a, b) => {
         const aIsModel = /\.(slpk|glb|gltf|obj)$/i.test(a.name) ? 0 : 1;
         const bIsModel = /\.(slpk|glb|gltf|obj)$/i.test(b.name) ? 0 : 1;
         return aIsModel - bIsModel;
       });
-
-      const isOnlyDemoLoaded =
-        modelLayers.length === 1 && modelLayers[0].format === 'demo';
 
       for (const entry of sorted) {
         const lower = entry.name.toLowerCase();
@@ -325,10 +683,14 @@ export default function App() {
             const { result, suggestedOrigin } = await parseSlpkFile(
               entry.name,
               entry.bytes,
-              currentOrigin ?? (isOnlyDemoLoaded ? null : worldOrigin),
+              currentOrigin,
             );
             currentOrigin = suggestedOrigin;
             modelObjectsRef.current.set(result.meta.id, result.group);
+            modelSourcesRef.current.set(result.meta.id, {
+              fileName: entry.name,
+              bytes: entry.bytes,
+            });
             addedModels.push(result.meta);
           } else if (lower.endsWith('.kml') || lower.endsWith('.kmz')) {
             const kmlLayer = await parseKmlOrKmzFile(
@@ -336,15 +698,9 @@ export default function App() {
               entry.bytes,
               kmlLayers.length + addedKmls.length,
             );
-            // If no real model is loaded and KML is far from demo site, re-anchor origin to KML center
-            if (!currentOrigin && isOnlyDemoLoaded) {
-              const distDeg = Math.hypot(
-                kmlLayer.center.lat - DEMO_WORLD_ORIGIN.lat,
-                kmlLayer.center.lon - DEMO_WORLD_ORIGIN.lon,
-              );
-              if (distDeg > 0.05) {
-                currentOrigin = kmlLayer.center;
-              }
+            // If no origin has been anchored yet, anchor scene origin to the KML center
+            if (!currentOrigin) {
+              currentOrigin = kmlLayer.center;
             }
             addedKmls.push(kmlLayer);
           } else if (
@@ -355,9 +711,13 @@ export default function App() {
             const anchor = currentOrigin ?? worldOrigin;
             const parsed = await parseStandard3DModel(entry.name, entry.bytes, anchor);
             modelObjectsRef.current.set(parsed.meta.id, parsed.group);
+            modelSourcesRef.current.set(parsed.meta.id, {
+              fileName: entry.name,
+              bytes: entry.bytes,
+            });
             addedModels.push(parsed.meta);
           } else {
-            errors.push(`${entry.name}: unsupported format (use .slpk, .kml, .kmz, .glb, .gltf, or .obj).`);
+            errors.push(`${entry.name}: unsupported format (use .terraslpk, .slpk, .kml, .kmz, .glb, .gltf, or .obj).`);
           }
         } catch (err) {
           errors.push(
@@ -367,34 +727,13 @@ export default function App() {
       }
 
       if (currentOrigin) {
-        // Check if origin shifted far away from the demo site (> 5km); if so, hide demo so real data is unobstructed
-        const shiftedFar =
-          Math.hypot(
-            currentOrigin.lat - DEMO_WORLD_ORIGIN.lat,
-            currentOrigin.lon - DEMO_WORLD_ORIGIN.lon,
-          ) > 0.05;
-
         setWorldOrigin(currentOrigin);
-
-        if (addedModels.length > 0) {
-          setModelLayers((prev) => [
-            ...prev.map((m) => (m.format === 'demo' && shiftedFar ? { ...m, visible: false } : m)),
-            ...addedModels,
-          ]);
-        }
-        if (addedKmls.length > 0) {
-          setKmlLayers((prev) => [
-            ...prev.map((k) => (shiftedFar && k.name.includes('115kV') ? { ...k, visible: false } : k)),
-            ...addedKmls,
-          ]);
-        }
-      } else {
-        if (addedModels.length > 0) {
-          setModelLayers((prev) => [...prev, ...addedModels]);
-        }
-        if (addedKmls.length > 0) {
-          setKmlLayers((prev) => [...prev, ...addedKmls]);
-        }
+      }
+      if (addedModels.length > 0) {
+        setModelLayers((prev) => [...prev, ...addedModels]);
+      }
+      if (addedKmls.length > 0) {
+        setKmlLayers((prev) => [...prev, ...addedKmls]);
       }
 
       // Focus camera on newly imported asset using exact mesh bounding box for 3D models
@@ -433,7 +772,7 @@ export default function App() {
         setDockCollapsed(false);
       }
     },
-    [kmlLayers.length, modelLayers, showToast, worldOrigin],
+    [kmlLayers.length, loadProjectFromBytes, modelLayers, showToast, worldOrigin],
   );
 
   // Electron Windows native file launch & double-click association listener
@@ -512,32 +851,6 @@ export default function App() {
     await importFileEntries(entries);
   };
 
-  const triggerBinaryDownload = (filename: string, bytes: Uint8Array) => {
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    const blob = new Blob([copy], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
-  const handleDownloadSampleSlpk = () => {
-    const bytes = generateSampleSlpkBytes(worldOrigin);
-    triggerBinaryDownload('Monitoring_Tower_Georeferenced.slpk', bytes);
-    showToast('info', 'Downloaded sample .slpk — drag it onto the 3D viewport to test the Esri I3S parser.');
-  };
-
-  const handleDownloadSampleKmz = () => {
-    const bytes = generateSampleKmzBytes(worldOrigin);
-    triggerBinaryDownload('UAV_LiDAR_Corridor_Elevated.kmz', bytes);
-    showToast('info', 'Downloaded sample .kmz — drag it onto the 3D viewport to test elevated KMZ overlays.');
-  };
-
   const handleNavTabClick = (tab: DockTab) => {
     setActiveTab(tab);
     setDockCollapsed(false);
@@ -553,6 +866,7 @@ export default function App() {
       disposeObject3D(obj);
       modelObjectsRef.current.delete(id);
     }
+    modelSourcesRef.current.delete(id);
     setModelLayers((prev) => prev.filter((m) => m.id !== id));
   };
 
@@ -1030,8 +1344,16 @@ export default function App() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".slpk,.kml,.kmz,.glb,.gltf,.obj"
+        accept=".terraslpk,.slpk,.kml,.kmz,.glb,.gltf,.obj"
         onChange={handleFileInputChange}
+        className="hidden"
+      />
+      {/* Hidden dedicated .terraslpk project picker */}
+      <input
+        ref={projectFileInputRef}
+        type="file"
+        accept=".terraslpk"
+        onChange={handleProjectFileInputChange}
         className="hidden"
       />
 
@@ -1154,6 +1476,13 @@ export default function App() {
 
         {/* Collapsible Bottom Control Dock */}
         <BottomControlDock
+          projectName={projectName}
+          onProjectNameChange={setProjectName}
+          isSavingProject={isSavingProject}
+          isLoadingFiles={isLoadingFiles}
+          onSaveProject={handleSaveProject}
+          onOpenProject={handleOpenProjectClick}
+          onNewProject={handleNewProject}
           activeTab={activeTab}
           onTabChange={setActiveTab}
           collapsed={dockCollapsed}
@@ -1224,9 +1553,6 @@ export default function App() {
           onZoomIn={() => viewportRef.current?.zoomBy(0.75)}
           onZoomOut={() => viewportRef.current?.zoomBy(1.32)}
           onImportClick={handleImportClick}
-          onDownloadSampleSlpk={handleDownloadSampleSlpk}
-          onDownloadSampleKmz={handleDownloadSampleKmz}
-          onResetDemoScene={loadDemoScene}
           cameraKeyframes={effectiveKeyframes}
           showCameraPath={showCameraPath}
           onToggleCameraPath={() => setShowCameraPath((prev) => !prev)}
@@ -1318,10 +1644,10 @@ export default function App() {
           <div className="pointer-events-none absolute inset-4 z-40 rounded-2xl border-2 border-dashed border-sky-400 bg-[#0d1118]/85 flex flex-col items-center justify-center gap-2 text-center">
             <Upload className="w-8 h-8 text-sky-400" />
             <div className="text-base font-semibold text-white">
-              Drop Geospatial 3D Models or KML/KMZ Overlays
+              Drop Project Files, 3D Models, or KML/KMZ Overlays
             </div>
             <p className="text-xs text-slate-300">
-              Supports .slpk scene layer packages, .kml / .kmz elevated linework, .glb, .gltf, and .obj
+              Supports .terraslpk projects, .slpk scene layer packages, .kml / .kmz linework, .glb, .gltf, and .obj
             </p>
           </div>
         )}

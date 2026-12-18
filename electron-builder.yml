@@ -20,6 +20,9 @@ win:
       arch:
         - x64
 fileAssociations:
+  - ext: terraslpk
+    name: TerraSLPK Project
+    description: TerraSLPK 3D Geospatial Project File
   - ext: slpk
     name: Esri Scene Layer Package
     description: Geospatial 3D Scene Layer Package

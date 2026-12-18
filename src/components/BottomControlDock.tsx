@@ -9,11 +9,12 @@ import {
   ChevronUp,
   Compass,
   Crosshair,
-  Download,
   Eye,
   EyeOff,
   FileDown,
+  FilePlus2,
   Film,
+  FolderOpen,
   Grid,
   Image,
   Layers,
@@ -21,6 +22,7 @@ import {
   Maximize2,
   Minus,
   Pause,
+  Pencil,
   PenTool,
   Pentagon,
   Play,
@@ -31,6 +33,7 @@ import {
   RotateCw,
   Ruler,
   Route,
+  Save,
   Spline,
   Square,
   Trash2,
@@ -84,6 +87,13 @@ import type { ProfileExportTheme } from '../scene/profileExporter';
 import { ProfileChart } from './ProfileChart';
 
 interface BottomControlDockProps {
+  projectName: string;
+  onProjectNameChange: (name: string) => void;
+  isSavingProject: boolean;
+  isLoadingFiles: boolean;
+  onSaveProject: () => void;
+  onOpenProject: () => void;
+  onNewProject: () => void;
   activeTab: DockTab;
   onTabChange: (tab: DockTab) => void;
   collapsed: boolean;
@@ -141,9 +151,6 @@ interface BottomControlDockProps {
   onZoomIn: () => void;
   onZoomOut: () => void;
   onImportClick: () => void;
-  onDownloadSampleSlpk: () => void;
-  onDownloadSampleKmz: () => void;
-  onResetDemoScene: () => void;
   // Video Keyframe & Export Props
   cameraKeyframes: CameraKeyframe[];
   showCameraPath: boolean;
@@ -206,6 +213,13 @@ interface BottomControlDockProps {
 }
 
 export function BottomControlDock({
+  projectName,
+  onProjectNameChange,
+  isSavingProject,
+  isLoadingFiles,
+  onSaveProject,
+  onOpenProject,
+  onNewProject,
   activeTab,
   onTabChange,
   collapsed,
@@ -262,9 +276,6 @@ export function BottomControlDock({
   onZoomIn,
   onZoomOut,
   onImportClick,
-  onDownloadSampleSlpk,
-  onDownloadSampleKmz,
-  onResetDemoScene,
   cameraKeyframes,
   showCameraPath,
   onToggleCameraPath,
@@ -325,6 +336,7 @@ export function BottomControlDock({
 }: BottomControlDockProps) {
   const pointInputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
   const geometryInputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
+  const layerNameInputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
   const [originLatDraft, setOriginLatDraft] = useState(worldOrigin.lat.toFixed(6));
   const [originLonDraft, setOriginLonDraft] = useState(worldOrigin.lon.toFixed(6));
   const [originAltDraft, setOriginAltDraft] = useState(worldOrigin.alt.toFixed(2));
@@ -715,9 +727,9 @@ export function BottomControlDock({
       {/* Collapsible Dock Body */}
       {!collapsed && (
         <div className="pointer-events-auto w-full rounded-b-xl border-x border-b border-slate-700/70 bg-[#0f141c]/96 shadow-2xl overflow-hidden">
-          {/* Segmented Tab Strip */}
-          <div className="flex items-center justify-between px-4 py-2 border-b border-slate-800/90 gap-4">
-            <div className="flex items-center gap-1 bg-[#161c27] p-1 rounded-lg">
+          {/* Segmented Tab Strip + Project Controls */}
+          <div className="flex flex-wrap items-center justify-between px-4 py-2 border-b border-slate-800/90 gap-3">
+            <div className="flex items-center gap-1 bg-[#161c27] p-1 rounded-lg overflow-x-auto">
               {(
                 [
                   { id: 'layers', label: `Layers (${modelLayers.length + kmlLayers.length})` },
@@ -755,8 +767,52 @@ export function BottomControlDock({
               ))}
             </div>
 
-            <div className="hidden md:flex items-center gap-3 text-xs text-slate-400">
-              <span>Drag &amp; drop .slpk, .kml, .kmz, .glb, or .obj anywhere</span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <input
+                type="text"
+                value={projectName}
+                onChange={(e) => onProjectNameChange(e.target.value)}
+                onBlur={(e) => {
+                  if (!e.target.value.trim()) onProjectNameChange('Untitled Project');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === 'Escape') {
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }}
+                aria-label="Project name"
+                title="Project file name"
+                className="w-32 sm:w-40 px-2 py-1 rounded-md bg-[#161c27] border border-slate-800 focus:border-sky-500/60 outline-none text-xs text-slate-200 truncate"
+              />
+              <button
+                type="button"
+                onClick={onSaveProject}
+                disabled={isSavingProject || isLoadingFiles}
+                title="Save project (.terraslpk) — Ctrl+S"
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-sky-500/15 border border-sky-500/40 text-sky-300 hover:bg-sky-500/25 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{isSavingProject ? 'Saving...' : 'Save'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenProject}
+                disabled={isLoadingFiles || isSavingProject}
+                title="Open project (.terraslpk)"
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-[#161c27] border border-slate-700/80 text-slate-200 hover:text-white hover:border-slate-600 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+                <span>Open</span>
+              </button>
+              <button
+                type="button"
+                onClick={onNewProject}
+                disabled={isLoadingFiles || isSavingProject}
+                title="New empty project"
+                className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
+              >
+                <FilePlus2 className="w-3.5 h-3.5" />
+              </button>
             </div>
           </div>
 
@@ -772,19 +828,11 @@ export function BottomControlDock({
                       <Layers className="w-3.5 h-3.5 text-sky-400" />
                       <span>3D Scene Models (.slpk, .glb, .obj)</span>
                     </h3>
-                    <button
-                      type="button"
-                      onClick={onDownloadSampleSlpk}
-                      className="text-xs text-sky-400 hover:text-sky-300 flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Download className="w-3 h-3" />
-                      <span>Sample .slpk</span>
-                    </button>
                   </div>
 
                   {modelLayers.length === 0 ? (
                     <div className="py-4 px-3 rounded-lg border border-dashed border-slate-700/80 text-center text-xs text-slate-400 flex flex-col items-center gap-2">
-                      <span>No 3D models loaded. Import an .slpk package or reload the sample site.</span>
+                      <span>No 3D models loaded. Drag &amp; drop or import an .slpk, .glb, .gltf, or .obj file.</span>
                       <button
                         type="button"
                         onClick={onImportClick}
@@ -802,10 +850,34 @@ export function BottomControlDock({
                           className="p-2.5 rounded-lg bg-[#151b26] border border-slate-800/90 flex flex-col gap-2"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="text-xs font-medium text-slate-100 truncate">
-                                {layer.name}
-                              </div>
+                            <div className="min-w-0 flex-1">
+                              <input
+                                ref={(el) => {
+                                  if (el) layerNameInputRefs.current.set(layer.id, el);
+                                  else layerNameInputRefs.current.delete(layer.id);
+                                }}
+                                type="text"
+                                value={layer.name}
+                                onChange={(e) =>
+                                  onUpdateModelLayer(layer.id, { name: e.target.value })
+                                }
+                                onBlur={(e) => {
+                                  const trimmed = e.target.value.trim();
+                                  if (!trimmed) {
+                                    onUpdateModelLayer(layer.id, { name: 'Untitled Model' });
+                                  } else if (trimmed !== layer.name) {
+                                    onUpdateModelLayer(layer.id, { name: trimmed });
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === 'Escape') {
+                                    (e.target as HTMLInputElement).blur();
+                                  }
+                                }}
+                                aria-label="Rename 3D model layer"
+                                title="Click to rename layer"
+                                className="w-full px-1 -mx-1 py-0.5 rounded bg-transparent hover:bg-[#0d1117]/70 focus:bg-[#0d1117] border border-transparent hover:border-slate-700/80 focus:border-sky-500/60 outline-none text-xs font-medium text-slate-100 truncate"
+                              />
                               <div className="text-[11px] text-slate-400 font-mono tabular-nums truncate">
                                 {layer.format.toUpperCase()} · {layer.spatialReference.name} ·{' '}
                                 {layer.stats.triangleCount.toLocaleString()} tris ·{' '}
@@ -813,6 +885,18 @@ export function BottomControlDock({
                               </div>
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const input = layerNameInputRefs.current.get(layer.id);
+                                  input?.focus();
+                                  input?.select();
+                                }}
+                                title="Rename layer"
+                                className="p-1.5 rounded text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition-colors cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => onFocusModelLayer(layer)}
@@ -925,29 +1009,19 @@ export function BottomControlDock({
                       <span className="inline-block w-2.5 h-0.5 bg-amber-400" aria-hidden="true" />
                       <span>KML / KMZ Elevation Linework</span>
                     </h3>
-                    <div className="flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={onDownloadSampleKmz}
-                        className="text-xs text-amber-400 hover:text-amber-300 flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Download className="w-3 h-3" />
-                        <span>Sample .kmz</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={onResetDemoScene}
-                        className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                        <span>Reset Demo</span>
-                      </button>
-                    </div>
                   </div>
 
                   {kmlLayers.length === 0 ? (
-                    <div className="py-5 px-3 rounded-lg border border-dashed border-slate-700/80 text-center text-xs text-slate-400">
-                      No KML or KMZ overlays loaded. Upload elevated linework to drape or project over your 3D models.
+                    <div className="py-4 px-3 rounded-lg border border-dashed border-slate-700/80 text-center text-xs text-slate-400 flex flex-col items-center gap-2">
+                      <span>No KML or KMZ overlays loaded. Upload elevated linework to drape or project over your 3D models.</span>
+                      <button
+                        type="button"
+                        onClick={onImportClick}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-slate-800 text-slate-200 hover:text-white transition-colors cursor-pointer"
+                      >
+                        <Upload className="w-3 h-3" />
+                        <span>Import KML / KMZ</span>
+                      </button>
                     </div>
                   ) : (
                     <div className="flex flex-col gap-2">
@@ -957,10 +1031,34 @@ export function BottomControlDock({
                           className="p-2.5 rounded-lg bg-[#151b26] border border-slate-800/90 flex flex-col gap-2"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="text-xs font-medium text-slate-100 truncate">
-                                {layer.name}
-                              </div>
+                            <div className="min-w-0 flex-1">
+                              <input
+                                ref={(el) => {
+                                  if (el) layerNameInputRefs.current.set(layer.id, el);
+                                  else layerNameInputRefs.current.delete(layer.id);
+                                }}
+                                type="text"
+                                value={layer.name}
+                                onChange={(e) =>
+                                  onUpdateKmlLayer(layer.id, { name: e.target.value })
+                                }
+                                onBlur={(e) => {
+                                  const trimmed = e.target.value.trim();
+                                  if (!trimmed) {
+                                    onUpdateKmlLayer(layer.id, { name: 'Untitled Overlay' });
+                                  } else if (trimmed !== layer.name) {
+                                    onUpdateKmlLayer(layer.id, { name: trimmed });
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === 'Escape') {
+                                    (e.target as HTMLInputElement).blur();
+                                  }
+                                }}
+                                aria-label="Rename KML or KMZ layer"
+                                title="Click to rename layer"
+                                className="w-full px-1 -mx-1 py-0.5 rounded bg-transparent hover:bg-[#0d1117]/70 focus:bg-[#0d1117] border border-transparent hover:border-slate-700/80 focus:border-amber-400/60 outline-none text-xs font-medium text-slate-100 truncate"
+                              />
                               <div className="text-[11px] text-slate-400 font-mono tabular-nums truncate">
                                 {layer.format.toUpperCase()} · {layer.features.length} feature
                                 {layer.features.length === 1 ? '' : 's'} ·{' '}
@@ -970,6 +1068,18 @@ export function BottomControlDock({
                               </div>
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const input = layerNameInputRefs.current.get(layer.id);
+                                  input?.focus();
+                                  input?.select();
+                                }}
+                                title="Rename layer"
+                                className="p-1.5 rounded text-slate-400 hover:text-amber-300 hover:bg-slate-800 transition-colors cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => onFocusKmlLayer(layer)}
@@ -1119,6 +1229,7 @@ export function BottomControlDock({
                     <button
                       type="button"
                       onClick={onToggleGrid}
+                      title="Toggle Geodetic Grid (F7)"
                       className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border transition-colors cursor-pointer ${
                         showGrid
                           ? 'bg-sky-500/20 border-sky-500/50 text-sky-300'

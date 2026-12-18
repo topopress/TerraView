@@ -63,8 +63,15 @@ export interface GeospatialViewportHandle {
   clearProfile: () => void;
   undoProfilePoint: () => void;
   generateCenterProfile: () => void;
+  getProfileVertices: () => [number, number, number][];
+  setProfileVertices: (vertices: [number, number, number][]) => void;
   setProfileHoverSample: (sample: ProfileSamplePoint | null) => void;
   captureCurrentCamera: () => CapturedCameraState | null;
+  setCameraPose: (
+    position: [number, number, number],
+    target: [number, number, number],
+    fov?: number,
+  ) => void;
   generateOrbitKeyframes: () => Omit<CameraKeyframe, 'id'>[];
   jumpToKeyframe: (keyframe: CameraKeyframe, instant?: boolean) => void;
   applyLayerOpacities: (layerOpacities: Record<string, number>) => void;
@@ -1049,6 +1056,12 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         const obj = modelObjectsRef.current.get(meta.id);
         if (!obj) continue;
         obj.userData.__layerId = meta.id;
+        obj.name = meta.name;
+        obj.traverse((child) => {
+          if ((child as THREE.Mesh).isMesh) {
+            child.userData.layerName = meta.name;
+          }
+        });
 
         if (obj.parent !== engine.modelsRoot) {
           engine.modelsRoot.add(obj);
@@ -1422,6 +1435,26 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
           );
           engine.rebuildProfileFromVertices();
         },
+        getProfileVertices: (): [number, number, number][] => {
+          const engine = engineRef.current;
+          if (!engine) return [];
+          return engine.profileVertices.map((v) => [v.x, v.y, v.z]);
+        },
+        setProfileVertices: (vertices: [number, number, number][]) => {
+          const engine = engineRef.current;
+          if (!engine) return;
+          engine.profileVertices.length = 0;
+          for (const v of vertices) {
+            if (Array.isArray(v) && v.length === 3) {
+              engine.profileVertices.push(new THREE.Vector3(v[0], v[1], v[2]));
+            }
+          }
+          if (engine.profileVertices.length === 0) {
+            engine.clearProfileVisuals();
+          } else {
+            engine.rebuildProfileFromVertices();
+          }
+        },
         setProfileHoverSample: (sample: ProfileSamplePoint | null) => {
           const engine = engineRef.current;
           if (!engine || !engine.profileHoverMarker) return;
@@ -1436,6 +1469,25 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
             );
             engine.profileHoverMarker.visible = true;
           }
+          engine.requestRender();
+        },
+        setCameraPose: (
+          position: [number, number, number],
+          target: [number, number, number],
+          fov?: number,
+        ) => {
+          const engine = engineRef.current;
+          if (!engine) return;
+          const { radius } = getSceneBounds();
+          calibrateFrustumAndFog(radius);
+          engine.cancelCameraTransition();
+          engine.camera.position.set(position[0], position[1], position[2]);
+          engine.controls.target.set(target[0], target[1], target[2]);
+          if (typeof fov === 'number' && Number.isFinite(fov) && fov >= 10 && fov <= 120) {
+            engine.camera.fov = fov;
+            engine.camera.updateProjectionMatrix();
+          }
+          engine.controls.update();
           engine.requestRender();
         },
         captureCurrentCamera: (): CapturedCameraState | null => {
