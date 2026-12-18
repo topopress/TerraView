@@ -3,6 +3,7 @@ import { Check, Copy, Download, ExternalLink, Globe, Link2, Package, X } from 'l
 import {
   WEB_SHARE_PRESETS,
   buildShareableViewerLink,
+  detectRestrictedCloudHost,
   type WebShareQualityPreset,
 } from '../scene/webShareExporter';
 import { formatFileSize } from '../geospatial/geoMath';
@@ -76,6 +77,10 @@ export function ShareSceneModal({
   const generatedLink = useMemo(
     () => buildShareableViewerLink(viewerUrl, hostedFileUrl),
     [viewerUrl, hostedFileUrl],
+  );
+  const restrictedHost = useMemo(
+    () => detectRestrictedCloudHost(hostedFileUrl),
+    [hostedFileUrl],
   );
 
   const handleCopyLink = async () => {
@@ -267,6 +272,17 @@ export function ShareSceneModal({
                   className="px-3 py-1.5 rounded-lg bg-[#0c1017] border border-slate-700 focus:border-sky-500/70 outline-none text-xs text-slate-100 font-mono"
                 />
               </label>
+
+              {restrictedHost && (
+                <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-200 leading-snug">
+                  <strong>{restrictedHost === 'google-drive' ? 'Google Drive' : 'OneDrive'}</strong>{' '}
+                  blocks direct browser streaming (CORS), so recipients opening this link will see a
+                  1-click <strong>Download &amp; Open</strong> prompt instead of auto-loading. For
+                  automatic 1-click loading, host the <span className="font-mono">.tvw</span> file
+                  on <strong>Dropbox</strong>, <strong>GitHub Releases</strong>, or{' '}
+                  <strong>Cloudflare R2</strong>.
+                </div>
+              )}
             </div>
 
             {generatedLink && (

@@ -387,16 +387,17 @@ export async function exportWebOptimizedSharePackage(
 }
 
 /**
- * Normalize common cloud-sharing URLs (Dropbox, GitHub blob links) into direct
- * CORS-friendly raw download URLs so recipients' browsers can stream `?scene=...` directly.
+ * Normalize common cloud-sharing URLs (Dropbox, GitHub blob links, Google Drive links)
+ * into direct download URLs.
  */
 export function normalizeDirectSceneUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
 
-  // Convert Dropbox share URLs -> direct CORS-friendly dl.dropboxusercontent.com
   try {
     const parsed = new URL(trimmed);
+
+    // Convert Dropbox share URLs -> direct CORS-friendly dl.dropboxusercontent.com
     if (
       parsed.hostname === 'www.dropbox.com' ||
       parsed.hostname === 'dropbox.com'
@@ -419,10 +420,50 @@ export function normalizeDirectSceneUrl(rawUrl: string): string {
       }
     }
 
+    // Convert Google Drive share/view URLs -> direct download endpoint
+    if (
+      parsed.hostname === 'drive.google.com' ||
+      parsed.hostname === 'docs.google.com'
+    ) {
+      const fileMatch = parsed.pathname.match(/\/file\/d\/([^/]+)/);
+      const fileId = fileMatch?.[1] ?? parsed.searchParams.get('id');
+      if (fileId) {
+        return `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`;
+      }
+    }
+
     return parsed.toString();
   } catch {
     // Allow relative paths (e.g. "scenes/site.tvw" hosted alongside GitHub Pages)
     return trimmed;
+  }
+}
+
+/**
+ * Identify consumer cloud hosts that block cross-origin browser fetch (CORS) or return HTML preview pages.
+ */
+export function detectRestrictedCloudHost(rawUrl: string): 'google-drive' | 'onedrive' | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    if (
+      host === 'drive.google.com' ||
+      host === 'drive.usercontent.google.com' ||
+      host === 'docs.google.com'
+    ) {
+      return 'google-drive';
+    }
+    if (
+      host === '1drv.ms' ||
+      host.endsWith('onedrive.live.com') ||
+      host.endsWith('.sharepoint.com')
+    ) {
+      return 'onedrive';
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -444,8 +485,18 @@ export function buildShareableViewerLink(viewerBaseUrl: string, hostedSceneUrl: 
   }
 }
 
+function hasZipSignature(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07) &&
+    (bytes[3] === 0x04 || bytes[3] === 0x06 || bytes[3] === 0x08)
+  );
+}
+
 /**
- * Fetch a remote .tvw file with incremental download progress reporting.
+ * Fetch a remote .tvw file with incremental download progress reporting and ZIP header validation.
  */
 export async function fetchRemoteSceneArchive(
   rawUrl: string,
@@ -463,6 +514,13 @@ export async function fetchRemoteSceneArchive(
     throw new Error(`Server returned HTTP ${response.status} (${response.statusText || 'download failed'}).`);
   }
 
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+    throw new Error(
+      'The file host returned a web page instead of the raw .tvw file (common with Google Drive or OneDrive links).',
+    );
+  }
+
   const contentLengthHeader = response.headers.get('content-length');
   const totalBytes = contentLengthHeader ? Number(contentLengthHeader) || null : null;
 
@@ -470,13 +528,18 @@ export async function fetchRemoteSceneArchive(
   try {
     const u = new URL(resolvedUrl, typeof window !== 'undefined' ? window.location.href : 'https://example.com');
     const seg = decodeURIComponent(u.pathname.split('/').pop() || '');
-    if (seg && seg.includes('.')) fileName = seg;
+    if (seg && seg.toLowerCase().endsWith('.tvw')) fileName = seg;
   } catch {
     // Keep default filename
   }
 
   if (!response.body) {
     const buf = new Uint8Array(await response.arrayBuffer());
+    if (!hasZipSignature(buf)) {
+      throw new Error(
+        'The downloaded response was not a valid .tvw file (the host likely returned a preview or login page).',
+      );
+    }
     onProgress?.(buf.byteLength, buf.byteLength);
     return { fileName, bytes: buf };
   }
@@ -484,11 +547,28 @@ export async function fetchRemoteSceneArchive(
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let loaded = 0;
+  let checkedHeader = false;
+  const headerBuf = new Uint8Array(4);
+  let headerFilled = 0;
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     if (value) {
+      if (!checkedHeader) {
+        const take = Math.min(4 - headerFilled, value.byteLength);
+        headerBuf.set(value.subarray(0, take), headerFilled);
+        headerFilled += take;
+        if (headerFilled >= 4) {
+          checkedHeader = true;
+          if (!hasZipSignature(headerBuf)) {
+            await reader.cancel().catch(() => {});
+            throw new Error(
+              'The host returned a web page instead of the raw .tvw archive (common with Google Drive or OneDrive links).',
+            );
+          }
+        }
+      }
       chunks.push(value);
       loaded += value.byteLength;
       onProgress?.(loaded, totalBytes);
@@ -500,6 +580,12 @@ export async function fetchRemoteSceneArchive(
   for (const chunk of chunks) {
     merged.set(chunk, offset);
     offset += chunk.byteLength;
+  }
+
+  if (!hasZipSignature(merged)) {
+    throw new Error(
+      'The downloaded response was not a valid .tvw file (the host likely returned a preview or login page).',
+    );
   }
 
   return { fileName, bytes: merged };
