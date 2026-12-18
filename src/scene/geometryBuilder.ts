@@ -461,6 +461,7 @@ export function buildSceneGeometryVisual(
   const scaleRef = Math.max(24, Math.min(800, sceneRadius));
   const lift = Math.max(0.14, Math.min(1.4, scaleRef * 0.0025));
   const dotRadius = Math.max(0.42, Math.min(4.2, scaleRef * 0.0085));
+  const vertexDotRadius = dotRadius * 0.25;
   const stemHeight = Math.max(2.4, Math.min(24, scaleRef * 0.045));
   const spriteHeight = Math.max(1.9, Math.min(16, scaleRef * 0.028));
 
@@ -501,7 +502,7 @@ export function buildSceneGeometryVisual(
         flatPos.push(v[0], y, v[2]);
 
         const dot = new THREE.Mesh(
-          new THREE.SphereGeometry(dotRadius * (isHi ? 1.15 : 0.88), 14, 14),
+          new THREE.SphereGeometry(vertexDotRadius * (isHi ? 1.15 : 0.88), 14, 14),
           new THREE.MeshBasicMaterial({ color: colorObj, depthTest: false }),
         );
         dot.position.set(v[0], y, v[2]);
@@ -537,7 +538,7 @@ export function buildSceneGeometryVisual(
         flatPos.push(v[0], y, v[2]);
 
         const dot = new THREE.Mesh(
-          new THREE.SphereGeometry(dotRadius * (isHi ? 1.15 : 0.85), 14, 14),
+          new THREE.SphereGeometry(vertexDotRadius * (isHi ? 1.15 : 0.85), 14, 14),
           new THREE.MeshBasicMaterial({ color: colorObj, depthTest: false }),
         );
         dot.position.set(v[0], y, v[2]);
@@ -588,7 +589,7 @@ export function buildSceneGeometryVisual(
       flatPos.push(v[0], y, v[2]);
 
       const dot = new THREE.Mesh(
-        new THREE.SphereGeometry(dotRadius * (idx === 0 ? 1.25 : 0.95), 14, 14),
+        new THREE.SphereGeometry(vertexDotRadius * (idx === 0 ? 1.25 : 0.95), 14, 14),
         new THREE.MeshBasicMaterial({
           color: idx === 0 ? 0xfef08a : draftColor.getHex(),
           depthTest: false,
