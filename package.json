@@ -1,8 +1,8 @@
 {
-  "name": "terraslpk",
+  "name": "terraview",
   "private": true,
   "version": "1.0.0",
-  "author": "TerraSLPK",
+  "author": "TerraView",
   "description": "Geospatial 3D .slpk model and elevated KML/KMZ linework viewer for Windows and Web",
   "main": "electron/main.cjs",
   "type": "module",
@@ -24,6 +24,7 @@
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "fflate": "^0.8.4",
+    "geotiff": "^3.0.5",
     "jspdf": "^4.2.1",
     "lucide-react": "^0.546.0",
     "proj4": "^2.23.0",

@@ -5,6 +5,7 @@ import type {
   CameraKeyframe,
   ElevationUnit,
   GeoPoint,
+  ImageryTextureMeta,
   KmlLayerMeta,
   ModelLayerMeta,
   ProfilePointAnnotation,
@@ -13,13 +14,22 @@ import type {
 } from '../types/geospatial';
 import type { ProfileExportTheme } from './profileExporter';
 
-export const PROJECT_FILE_EXTENSION = '.terraslpk';
+export const PROJECT_FILE_EXTENSION = '.tvw';
 export const PROJECT_SCHEMA_VERSION = 1;
 
 export interface SerializedModelEntry {
   meta: ModelLayerMeta;
   assetPath: string;
   sourceFileName: string;
+}
+
+export interface SerializedImageryEntry {
+  meta: ImageryTextureMeta;
+  assetPath: string;
+  sourceFileName: string;
+  worldFileName?: string;
+  worldFileText?: string;
+  prjText?: string;
 }
 
 export interface SerializedProfileState {
@@ -47,9 +57,10 @@ export interface SerializedCameraState {
   fov: number;
 }
 
-export interface TerraSlpkProjectFile {
+export interface TerraViewProjectFile {
   schemaVersion: number;
-  app: 'TerraSLPK';
+  app: 'TerraView' | 'TerraSLPK';
+  webShareOptimized?: boolean;
   projectName: string;
   savedAt: string;
   worldOrigin: GeoPoint;
@@ -61,6 +72,7 @@ export interface TerraSlpkProjectFile {
   autoOrbitReverse: boolean;
   camera: SerializedCameraState | null;
   models: SerializedModelEntry[];
+  imageryLayers?: SerializedImageryEntry[];
   kmlLayers: KmlLayerMeta[];
   geometryFeatures: SceneGeometryFeature[];
   profile: SerializedProfileState | null;
@@ -70,6 +82,14 @@ export interface TerraSlpkProjectFile {
 export interface ModelSourceAsset {
   fileName: string;
   bytes: Uint8Array;
+}
+
+export interface ImagerySourceAsset {
+  fileName: string;
+  bytes: Uint8Array;
+  worldFileName?: string;
+  worldFileText?: string;
+  prjText?: string;
 }
 
 export interface ProjectSerializeInput {
@@ -84,6 +104,8 @@ export interface ProjectSerializeInput {
   camera: SerializedCameraState | null;
   modelLayers: ModelLayerMeta[];
   modelSources: Map<string, ModelSourceAsset>;
+  imageryLayers?: ImageryTextureMeta[];
+  imagerySources?: Map<string, ImagerySourceAsset>;
   kmlLayers: KmlLayerMeta[];
   geometryFeatures: SceneGeometryFeature[];
   profile: SerializedProfileState | null;
@@ -91,8 +113,9 @@ export interface ProjectSerializeInput {
 }
 
 export interface LoadedProjectBundle {
-  project: TerraSlpkProjectFile;
+  project: TerraViewProjectFile;
   modelAssets: Map<string, Uint8Array>;
+  imageryAssets: Map<string, Uint8Array>;
 }
 
 function sanitizeArchiveSegment(input: string): string {
@@ -106,15 +129,20 @@ export function sanitizeProjectFilename(projectName: string): string {
     .replace(/[<>:"/\\|?*]+/g, '_')
     .replace(/\s+/g, '_')
     .replace(/^_+|_+$/g, '');
-  const safe = base || 'TerraSLPK_Project';
+  const safe = base || 'TerraView_Project';
   return safe.toLowerCase().endsWith(PROJECT_FILE_EXTENSION)
     ? safe
     : `${safe}${PROJECT_FILE_EXTENSION}`;
 }
 
+export function isProjectFileName(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return lower.endsWith('.tvw') || lower.endsWith('.terraslpk');
+}
+
 /**
  * Pack full workspace state (layers + embedded 3D model binaries, KML overlays,
- * geometry, 3D profile, video keyframes, CRS, and camera) into a portable .terraslpk ZIP archive.
+ * geometry, 3D profile, video keyframes, CRS, and camera) into a portable .tvw ZIP archive.
  */
 export async function serializeProjectToZip(input: ProjectSerializeInput): Promise<Uint8Array> {
   const zipEntries: AsyncZippable = {};
@@ -140,9 +168,28 @@ export async function serializeProjectToZip(input: ProjectSerializeInput): Promi
     });
   }
 
-  const projectPayload: TerraSlpkProjectFile = {
+  const serializedImagery: SerializedImageryEntry[] = [];
+  const imgList = input.imageryLayers ?? [];
+  for (let i = 0; i < imgList.length; i++) {
+    const meta = imgList[i];
+    const source = input.imagerySources?.get(meta.id);
+    if (!source) continue;
+    const safeFileName = sanitizeArchiveSegment(source.fileName);
+    const assetPath = `imagery/${String(i + 1).padStart(2, '0')}_${sanitizeArchiveSegment(meta.id)}_${safeFileName}`;
+    zipEntries[assetPath] = [source.bytes, { level: 0 }];
+    serializedImagery.push({
+      meta,
+      assetPath,
+      sourceFileName: source.fileName,
+      worldFileName: source.worldFileName,
+      worldFileText: source.worldFileText,
+      prjText: source.prjText,
+    });
+  }
+
+  const projectPayload: TerraViewProjectFile = {
     schemaVersion: PROJECT_SCHEMA_VERSION,
-    app: 'TerraSLPK',
+    app: 'TerraView',
     projectName: input.projectName.trim() || 'Untitled Project',
     savedAt: new Date().toISOString(),
     worldOrigin: input.worldOrigin,
@@ -154,6 +201,7 @@ export async function serializeProjectToZip(input: ProjectSerializeInput): Promi
     autoOrbitReverse: input.autoOrbitReverse,
     camera: input.camera,
     models: serializedModels,
+    imageryLayers: serializedImagery,
     kmlLayers: input.kmlLayers,
     geometryFeatures: input.geometryFeatures,
     profile: input.profile,
@@ -174,13 +222,13 @@ export async function serializeProjectToZip(input: ProjectSerializeInput): Promi
 }
 
 /**
- * Unpack and validate a .terraslpk project archive back into workspace state and model assets.
+ * Unpack and validate a .tvw project archive back into workspace state and model assets.
  */
 export async function deserializeProjectFromZip(bytes: Uint8Array): Promise<LoadedProjectBundle> {
   const files = await new Promise<Record<string, Uint8Array>>((resolve, reject) => {
     unzip(bytes, (err, unpacked) => {
       if (err) {
-        reject(new Error(`Invalid or corrupted .terraslpk project archive: ${err.message}`));
+        reject(new Error(`Invalid or corrupted .tvw project archive: ${err.message}`));
       } else {
         resolve(unpacked);
       }
@@ -189,7 +237,7 @@ export async function deserializeProjectFromZip(bytes: Uint8Array): Promise<Load
 
   const manifestBytes = files['project.json'];
   if (!manifestBytes) {
-    throw new Error('This file is not a valid TerraSLPK project (missing project.json).');
+    throw new Error('This file is not a valid TerraView project (missing project.json).');
   }
 
   let parsed: unknown;
@@ -203,10 +251,10 @@ export async function deserializeProjectFromZip(bytes: Uint8Array): Promise<Load
     throw new Error('Project manifest has an invalid structure.');
   }
 
-  const project = parsed as TerraSlpkProjectFile;
+  const project = parsed as TerraViewProjectFile;
   if (typeof project.schemaVersion !== 'number' || project.schemaVersion > PROJECT_SCHEMA_VERSION) {
     throw new Error(
-      `Unsupported project schema version (${String(project.schemaVersion)}). Please update TerraSLPK.`,
+      `Unsupported project schema version (${String(project.schemaVersion)}). Please update TerraView.`,
     );
   }
 
@@ -218,5 +266,13 @@ export async function deserializeProjectFromZip(bytes: Uint8Array): Promise<Load
     }
   }
 
-  return { project, modelAssets };
+  const imageryAssets = new Map<string, Uint8Array>();
+  for (const entry of project.imageryLayers ?? []) {
+    const assetBytes = files[entry.assetPath];
+    if (assetBytes) {
+      imageryAssets.set(entry.meta.id, assetBytes);
+    }
+  }
+
+  return { project, modelAssets, imageryAssets };
 }

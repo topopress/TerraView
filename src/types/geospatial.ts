@@ -22,7 +22,7 @@ export interface SpatialReferenceInfo {
 export interface ModelLayerMeta {
   id: string;
   name: string;
-  format: 'slpk' | 'glb' | 'gltf' | 'obj';
+  format: 'slpk' | 'tif' | 'glb' | 'gltf' | 'obj';
   visible: boolean;
   opacity: number;
   verticalOffset: number;
@@ -40,6 +40,25 @@ export interface ModelLayerMeta {
   };
   notes?: string;
   diagnostics?: string;
+  /** Optional ID of an imported ImageryTextureMeta draped over this DEM layer */
+  drapedTextureId?: string | null;
+  /** Indicates how the draped imagery was aligned onto the DEM */
+  drapedTextureMode?: 'georeferenced' | 'stretched' | null;
+}
+
+export interface ImageryTextureMeta {
+  id: string;
+  name: string;
+  format: 'tif' | 'jpg';
+  width: number;
+  height: number;
+  fileSizeBytes: number;
+  hasGeoref: boolean;
+  hasWorldFile: boolean;
+  worldFileName?: string;
+  spatialReference: SpatialReferenceInfo;
+  bounds?: GeoBounds;
+  notes?: string;
 }
 
 export type KmlAltitudeMode =

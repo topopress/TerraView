@@ -34,6 +34,7 @@ import {
   Ruler,
   Route,
   Save,
+  Share2,
   Spline,
   Square,
   Trash2,
@@ -52,6 +53,7 @@ import type {
   GeoPoint,
   GeometryDrawTool,
   GeometryVertex,
+  ImageryTextureMeta,
   KmlAltitudeOverride,
   KmlLayerMeta,
   MeasurementResult,
@@ -94,6 +96,7 @@ interface BottomControlDockProps {
   onSaveProject: () => void;
   onOpenProject: () => void;
   onNewProject: () => void;
+  onOpenShareModal: () => void;
   activeTab: DockTab;
   onTabChange: (tab: DockTab) => void;
   collapsed: boolean;
@@ -140,10 +143,14 @@ interface BottomControlDockProps {
   onHighlightGeometry: (id: string | null) => void;
   onFocusGeometry: (feature: SceneGeometryFeature) => void;
   modelLayers: ModelLayerMeta[];
+  imageryLayers: ImageryTextureMeta[];
   kmlLayers: KmlLayerMeta[];
   onUpdateModelLayer: (id: string, patch: Partial<ModelLayerMeta>) => void;
   onRemoveModelLayer: (id: string) => void;
   onFocusModelLayer: (layer: ModelLayerMeta) => void;
+  onAssignDemDrapeTexture: (demId: string, imageryId: string | null) => void;
+  onUploadDemDrapeImage: (demId: string) => void;
+  onRemoveImageryLayer: (imageryId: string) => void;
   onUpdateKmlLayer: (id: string, patch: Partial<KmlLayerMeta>) => void;
   onRemoveKmlLayer: (id: string) => void;
   onFocusKmlLayer: (layer: KmlLayerMeta) => void;
@@ -220,6 +227,7 @@ export function BottomControlDock({
   onSaveProject,
   onOpenProject,
   onNewProject,
+  onOpenShareModal,
   activeTab,
   onTabChange,
   collapsed,
@@ -265,10 +273,14 @@ export function BottomControlDock({
   onHighlightGeometry,
   onFocusGeometry,
   modelLayers,
+  imageryLayers,
   kmlLayers,
   onUpdateModelLayer,
   onRemoveModelLayer,
   onFocusModelLayer,
+  onAssignDemDrapeTexture,
+  onUploadDemDrapeImage,
+  onRemoveImageryLayer,
   onUpdateKmlLayer,
   onRemoveKmlLayer,
   onFocusKmlLayer,
@@ -788,7 +800,7 @@ export function BottomControlDock({
                 type="button"
                 onClick={onSaveProject}
                 disabled={isSavingProject || isLoadingFiles}
-                title="Save project (.terraslpk) — Ctrl+S"
+                title="Save project (.tvw) — Ctrl+S"
                 className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-sky-500/15 border border-sky-500/40 text-sky-300 hover:bg-sky-500/25 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Save className="w-3.5 h-3.5" />
@@ -798,11 +810,21 @@ export function BottomControlDock({
                 type="button"
                 onClick={onOpenProject}
                 disabled={isLoadingFiles || isSavingProject}
-                title="Open project (.terraslpk)"
+                title="Open project (.tvw)"
                 className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-[#161c27] border border-slate-700/80 text-slate-200 hover:text-white hover:border-slate-600 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
                 <span>Open</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenShareModal}
+                disabled={isLoadingFiles || isSavingProject}
+                title="Export Web Share package (.tvw) & generate browser share link"
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share</span>
               </button>
               <button
                 type="button"
@@ -826,13 +848,13 @@ export function BottomControlDock({
                   <div className="flex items-center justify-between">
                     <h3 className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
                       <Layers className="w-3.5 h-3.5 text-sky-400" />
-                      <span>3D Scene Models (.slpk, .glb, .obj)</span>
+                      <span>3D Scene Models (.slpk, .tif DEM, .glb, .obj)</span>
                     </h3>
                   </div>
 
                   {modelLayers.length === 0 ? (
                     <div className="py-4 px-3 rounded-lg border border-dashed border-slate-700/80 text-center text-xs text-slate-400 flex flex-col items-center gap-2">
-                      <span>No 3D models loaded. Drag &amp; drop or import an .slpk, .glb, .gltf, or .obj file.</span>
+                      <span>No 3D models loaded. Drag &amp; drop or import an .slpk, GeoTIFF DEM (.tif/.tiff), .glb, .gltf, or .obj file.</span>
                       <button
                         type="button"
                         onClick={onImportClick}
@@ -979,6 +1001,62 @@ export function BottomControlDock({
                               Wireframe
                             </button>
                           </div>
+
+                          {/* DEM Imagery Draping Controls (RGB GeoTIFF or JPG + JGW World File) */}
+                          {layer.format === 'tif' && (
+                            <div className="flex items-center gap-2 pt-1 border-t border-slate-800/80 text-[11px] text-slate-300 flex-wrap">
+                              <span className="inline-flex items-center gap-1 text-slate-400 shrink-0">
+                                <Image className="w-3 h-3 text-emerald-400" />
+                                <span>Drape</span>
+                              </span>
+                              <select
+                                value={layer.drapedTextureId ?? ''}
+                                onChange={(e) =>
+                                  onAssignDemDrapeTexture(
+                                    layer.id,
+                                    e.target.value ? e.target.value : null,
+                                  )
+                                }
+                                aria-label="Select draped texture for DEM layer"
+                                className="flex-1 min-w-[130px] px-2 py-0.5 rounded bg-[#0d1117] border border-slate-700 text-slate-200 text-[11px] outline-none focus:border-sky-500/60"
+                              >
+                                <option value="">Elevation Colors (Default)</option>
+                                {imageryLayers.map((img) => (
+                                  <option key={img.id} value={img.id}>
+                                    {img.name} ({img.format === 'jpg'
+                                      ? img.hasWorldFile
+                                        ? 'JPG+JGW'
+                                        : 'JPG'
+                                      : 'RGB TIF'})
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => onUploadDemDrapeImage(layer.id)}
+                                title="Import an RGB GeoTIFF (.tif) or .jpg + .jgw world file to drape over this DEM"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                              >
+                                <Upload className="w-3 h-3" />
+                                <span>Load Image</span>
+                              </button>
+                              {layer.drapedTextureId && layer.drapedTextureMode && (
+                                <span
+                                  className="text-[10px] font-mono text-emerald-300/90 whitespace-nowrap"
+                                  title={
+                                    layer.drapedTextureMode === 'georeferenced'
+                                      ? 'Aligned accurately using GeoTIFF / world-file coordinates'
+                                      : 'Stretched to DEM extent (add a .jgw or GeoTIFF spatial reference for exact placement)'
+                                  }
+                                >
+                                  {layer.drapedTextureMode === 'georeferenced'
+                                    ? 'Georef'
+                                    : 'Fitted'}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
                           {layer.notes && (
                             <p className="text-[11px] text-slate-400 leading-snug">{layer.notes}</p>
                           )}
@@ -998,6 +1076,48 @@ export function BottomControlDock({
                           )}
                         </div>
                       ))}
+                    </div>
+                  )}
+
+                  {/* Imported Imagery Textures Library (RGB GeoTIFF & JPG+JGW) */}
+                  {imageryLayers.length > 0 && (
+                    <div className="flex flex-col gap-1.5 pt-1 border-t border-slate-800/80">
+                      <div className="text-[11px] font-semibold text-slate-400 flex items-center gap-1.5">
+                        <Image className="w-3 h-3 text-emerald-400" />
+                        <span>Drape Imagery ({imageryLayers.length})</span>
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        {imageryLayers.map((img) => (
+                          <div
+                            key={img.id}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#151b26] border border-slate-800/90 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-medium text-slate-100 truncate">
+                                {img.name}
+                              </div>
+                              <div className="text-[10px] text-slate-400 font-mono tabular-nums truncate">
+                                {img.format === 'jpg'
+                                  ? img.hasWorldFile
+                                    ? 'JPG+JGW'
+                                    : 'JPG'
+                                  : 'RGB TIF'}{' '}
+                                · {img.width}×{img.height} ·{' '}
+                                {img.hasGeoref ? img.spatialReference.name : 'No world file'} ·{' '}
+                                {formatFileSize(img.fileSizeBytes)}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => onRemoveImageryLayer(img.id)}
+                              title="Remove imagery texture"
+                              className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition-colors shrink-0 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
                 </div>

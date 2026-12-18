@@ -7,7 +7,28 @@ app.commandLine.appendSwitch('ignore-gpu-blocklist');
 app.commandLine.appendSwitch('enable-webgl');
 app.commandLine.appendSwitch('enable-unsafe-swiftshader');
 
-const SUPPORTED_EXTS = ['.terraslpk', '.slpk', '.kml', '.kmz', '.glb', '.gltf', '.obj'];
+const SUPPORTED_EXTS = [
+  '.tvw',
+  '.terraslpk',
+  '.slpk',
+  '.tif',
+  '.tiff',
+  '.jpg',
+  '.jpeg',
+  '.jgw',
+  '.jpgw',
+  '.jpegw',
+  '.tfw',
+  '.tifw',
+  '.tiffw',
+  '.wld',
+  '.prj',
+  '.kml',
+  '.kmz',
+  '.glb',
+  '.gltf',
+  '.obj',
+];
 
 function extractSupportedArgs(argv) {
   return argv.filter((arg) => {
@@ -27,7 +48,7 @@ function createWindow() {
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: '#0d1117',
-    title: 'TerraSLPK — Geospatial 3D & KML Viewer',
+    title: 'TerraView — Geospatial 3D & KML Viewer',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -89,34 +110,79 @@ ipcMain.handle('desktop:get-launch-files', () => {
 ipcMain.handle('desktop:open-files-dialog', async () => {
   if (!mainWindow) return [];
   const result = await dialog.showOpenDialog(mainWindow, {
-    title: 'Import Geospatial 3D Models, KML/KMZ Linework, or Project Files',
+    title: 'Import Geospatial 3D Models, Imagery, KML/KMZ Linework, or Project Files',
     properties: ['openFile', 'multiSelections'],
     filters: [
       {
         name: 'All Geospatial & Project Files',
-        extensions: ['terraslpk', 'slpk', 'kml', 'kmz', 'glb', 'gltf', 'obj'],
+        extensions: [
+          'tvw',
+          'terraslpk',
+          'slpk',
+          'tif',
+          'tiff',
+          'jpg',
+          'jpeg',
+          'jgw',
+          'jpgw',
+          'tfw',
+          'wld',
+          'prj',
+          'kml',
+          'kmz',
+          'glb',
+          'gltf',
+          'obj',
+        ],
       },
-      { name: 'TerraSLPK Project (*.terraslpk)', extensions: ['terraslpk'] },
+      { name: 'TerraView Project (*.tvw)', extensions: ['tvw', 'terraslpk'] },
       { name: 'Esri Scene Layer Package (*.slpk)', extensions: ['slpk'] },
+      { name: 'GeoTIFF DEM / RGB Orthophoto (*.tif, *.tiff)', extensions: ['tif', 'tiff'] },
+      {
+        name: 'Orthophoto / Drape Imagery (*.tif, *.jpg, *.jgw)',
+        extensions: ['tif', 'tiff', 'jpg', 'jpeg', 'jgw', 'jpgw', 'tfw', 'wld', 'prj'],
+      },
       { name: 'KML / KMZ Elevation Linework (*.kml, *.kmz)', extensions: ['kml', 'kmz'] },
       { name: '3D Mesh Models (*.glb, *.gltf, *.obj)', extensions: ['glb', 'gltf', 'obj'] },
     ],
   });
   if (result.canceled) return [];
-  return result.filePaths;
+
+  // Auto-discover companion world files (.jgw/.jpgw/.tfw/.wld) and .prj files next to selected images
+  const outPaths = [...result.filePaths];
+  const seen = new Set(outPaths.map((p) => p.toLowerCase()));
+  for (const fp of result.filePaths) {
+    const ext = path.extname(fp).toLowerCase();
+    const baseNoExt = fp.slice(0, fp.length - ext.length);
+    const candidates =
+      ext === '.jpg' || ext === '.jpeg'
+        ? ['.jgw', '.jpgw', '.jpegw', '.wld', '.prj', '.JGW', '.WLD', '.PRJ']
+        : ext === '.tif' || ext === '.tiff'
+          ? ['.tfw', '.tifw', '.tiffw', '.wld', '.prj', '.TFW', '.WLD', '.PRJ']
+          : [];
+    for (const sideExt of candidates) {
+      const sidePath = `${baseNoExt}${sideExt}`;
+      if (!seen.has(sidePath.toLowerCase()) && fs.existsSync(sidePath)) {
+        seen.add(sidePath.toLowerCase());
+        outPaths.push(sidePath);
+      }
+    }
+  }
+
+  return outPaths;
 });
 
 ipcMain.handle('desktop:save-project-dialog', async (_event, defaultName, bytes) => {
   if (!mainWindow) return null;
   const result = await dialog.showSaveDialog(mainWindow, {
-    title: 'Save TerraSLPK Project',
-    defaultPath: typeof defaultName === 'string' && defaultName ? defaultName : 'TerraSLPK_Project.terraslpk',
-    filters: [{ name: 'TerraSLPK Project (*.terraslpk)', extensions: ['terraslpk'] }],
+    title: 'Save TerraView Project',
+    defaultPath: typeof defaultName === 'string' && defaultName ? defaultName : 'TerraView_Project.tvw',
+    filters: [{ name: 'TerraView Project (*.tvw)', extensions: ['tvw'] }],
   });
   if (result.canceled || !result.filePath) return null;
-  const outPath = result.filePath.toLowerCase().endsWith('.terraslpk')
+  const outPath = result.filePath.toLowerCase().endsWith('.tvw')
     ? result.filePath
-    : `${result.filePath}.terraslpk`;
+    : `${result.filePath}.tvw`;
   await fs.promises.writeFile(outPath, Buffer.from(bytes));
   return outPath;
 });

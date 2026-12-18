@@ -330,7 +330,7 @@ export function parseKmlText(
     lineWidthScale: 1,
     showCurtains: features.some((f) => f.extrude),
     showVertices: false,
-    altitudeModeOverride: 'file',
+    altitudeModeOverride: 'absolute',
     bounds,
     center,
     features,

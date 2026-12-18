@@ -1,6 +1,6 @@
-appId: com.terraslpk.geospatialviewer
-productName: TerraSLPK
-copyright: Copyright © 2026 TerraSLPK
+appId: com.terraview.geospatialviewer
+productName: TerraView
+copyright: Copyright © 2026 TerraView
 electronVersion: "33.4.0"
 npmRebuild: false
 directories:
@@ -20,9 +20,9 @@ win:
       arch:
         - x64
 fileAssociations:
-  - ext: terraslpk
-    name: TerraSLPK Project
-    description: TerraSLPK 3D Geospatial Project File
+  - ext: tvw
+    name: TerraView Project
+    description: TerraView 3D Geospatial Project File
   - ext: slpk
     name: Esri Scene Layer Package
     description: Geospatial 3D Scene Layer Package
@@ -38,6 +38,6 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: TerraSLPK
+  shortcutName: TerraView
 portable:
   artifactName: "${productName}-${version}-${arch}-Portable.${ext}"

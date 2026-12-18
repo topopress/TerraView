@@ -13,6 +13,7 @@ import type {
   GeoPoint,
   GeometryDrawTool,
   GeometryVertex,
+  ImageryTextureMeta,
   KmlLayerMeta,
   MeasurementResult,
   ModelLayerMeta,
@@ -24,7 +25,21 @@ import type {
 } from './types/geospatial';
 import { GeospatialViewport, type GeospatialViewportHandle } from './components/GeospatialViewport';
 import { BottomControlDock } from './components/BottomControlDock';
+import { ShareSceneModal } from './components/ShareSceneModal';
 import { parseSlpkFile } from './parsers/slpkParser';
+import { inspectTiffKind, parseDemTiffFile } from './parsers/demTiffParser';
+import {
+  applyImageryDrapeToDem,
+  attachWorldFileToImagery,
+  doesImageryOverlapDem,
+  getFileStem,
+  isJpgFileName,
+  isPrjFileName,
+  isWorldFileName,
+  parseJpgWithWorldFile,
+  parseRgbTiffImagery,
+  type ParsedImageryAsset,
+} from './parsers/imageryDrapeParser';
 import { parseKmlOrKmzFile } from './parsers/kmlParser';
 import { parseStandard3DModel } from './parsers/modelLoader';
 import { disposeObject3D } from './scene/kmlSceneBuilder';
@@ -42,11 +57,19 @@ import {
 } from './scene/profileExporter';
 import {
   deserializeProjectFromZip,
+  isProjectFileName,
   sanitizeProjectFilename,
   serializeProjectToZip,
+  type ImagerySourceAsset,
   type ModelSourceAsset,
 } from './scene/projectSerializer';
-import { formatActiveCrsLabel, formatLat, formatLon } from './geospatial/geoMath';
+import {
+  exportWebOptimizedSharePackage,
+  fetchRemoteSceneArchive,
+  normalizeDirectSceneUrl,
+  type WebShareQualityPreset,
+} from './scene/webShareExporter';
+import { formatActiveCrsLabel, formatFileSize, formatLat, formatLon } from './geospatial/geoMath';
 
 interface ToastMessage {
   kind: 'info' | 'error';
@@ -56,14 +79,33 @@ interface ToastMessage {
 export default function App() {
   const viewportRef = useRef<GeospatialViewportHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const drapeFileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingDrapeDemIdRef = useRef<string | null>(null);
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
   const modelObjectsRef = useRef<Map<string, THREE.Group>>(new Map());
   const modelSourcesRef = useRef<Map<string, ModelSourceAsset>>(new Map());
+  const imageryAssetsRef = useRef<Map<string, ParsedImageryAsset>>(new Map());
+  const imagerySourcesRef = useRef<Map<string, ImagerySourceAsset>>(new Map());
 
   const [projectName, setProjectName] = useState('Untitled Project');
   const [isSavingProject, setIsSavingProject] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [isExportingWebShare, setIsExportingWebShare] = useState(false);
+  const [webShareStatus, setWebShareStatus] = useState('');
+  const [lastWebShareSummary, setLastWebShareSummary] = useState<{
+    fileName: string;
+    sizeBytes: number;
+  } | null>(null);
+  const [remoteSceneLoad, setRemoteSceneLoad] = useState<{
+    active: boolean;
+    url: string;
+    loadedBytes: number;
+    totalBytes: number | null;
+    error: string | null;
+  } | null>(null);
   const [worldOrigin, setWorldOrigin] = useState<GeoPoint>({ lat: 0, lon: 0, alt: 0 });
   const [modelLayers, setModelLayers] = useState<ModelLayerMeta[]>([]);
+  const [imageryLayers, setImageryLayers] = useState<ImageryTextureMeta[]>([]);
   const [kmlLayers, setKmlLayers] = useState<KmlLayerMeta[]>([]);
 
   const [activeTab, setActiveTab] = useState<DockTab>('layers');
@@ -283,7 +325,7 @@ export default function App() {
     handleAddKeyframe,
   ]);
 
-  // Load a complete .terraslpk project archive (layers, geometry, profile, keyframes, CRS, camera)
+  // Load a complete .tvw project archive (layers, geometry, profile, keyframes, CRS, camera)
   const loadProjectFromBytes = useCallback(
     async (fileName: string, bytes: Uint8Array) => {
       setIsLoadingFiles(true);
@@ -296,17 +338,71 @@ export default function App() {
       setDraftGeometryVertices([]);
 
       try {
-        const { project, modelAssets } = await deserializeProjectFromZip(bytes);
+        const { project, modelAssets, imageryAssets } = await deserializeProjectFromZip(bytes);
 
-        // Dispose existing 3D model scene graphs before loading project assets
+        // Detach shared draped textures and dispose existing 3D model scene graphs & imagery before loading project
         for (const obj of modelObjectsRef.current.values()) {
+          applyImageryDrapeToDem(obj, null);
           disposeObject3D(obj);
         }
         modelObjectsRef.current.clear();
         modelSourcesRef.current.clear();
 
+        for (const imgAsset of imageryAssetsRef.current.values()) {
+          imgAsset.texture.dispose();
+        }
+        imageryAssetsRef.current.clear();
+        imagerySourcesRef.current.clear();
+
         const restoredModels: ModelLayerMeta[] = [];
+        const restoredImagery: ImageryTextureMeta[] = [];
         const modelWarnings: string[] = [];
+
+        // Restore imagery textures first so DEM layers can immediately re-drape their assigned texture
+        for (const imgEntry of project.imageryLayers ?? []) {
+          const imgBytes = imageryAssets.get(imgEntry.meta.id);
+          if (!imgBytes) {
+            modelWarnings.push(`Missing imagery data for "${imgEntry.meta.name}".`);
+            continue;
+          }
+          try {
+            const parsedImg =
+              imgEntry.meta.format === 'jpg' || isJpgFileName(imgEntry.sourceFileName)
+                ? await parseJpgWithWorldFile(
+                    imgEntry.sourceFileName,
+                    imgBytes,
+                    imgEntry.worldFileText,
+                    imgEntry.worldFileName,
+                    imgEntry.prjText,
+                  )
+                : await parseRgbTiffImagery(
+                    imgEntry.sourceFileName,
+                    imgBytes,
+                    imgEntry.worldFileText,
+                    imgEntry.worldFileName,
+                    imgEntry.prjText,
+                  );
+            const restoredImgMeta: ImageryTextureMeta = {
+              ...parsedImg.meta,
+              id: imgEntry.meta.id,
+              name: imgEntry.meta.name,
+            };
+            const stampedAsset: ParsedImageryAsset = { ...parsedImg, meta: restoredImgMeta };
+            imageryAssetsRef.current.set(restoredImgMeta.id, stampedAsset);
+            imagerySourcesRef.current.set(restoredImgMeta.id, {
+              fileName: imgEntry.sourceFileName,
+              bytes: imgBytes,
+              worldFileName: imgEntry.worldFileName,
+              worldFileText: imgEntry.worldFileText,
+              prjText: imgEntry.prjText,
+            });
+            restoredImagery.push(restoredImgMeta);
+          } catch (err) {
+            modelWarnings.push(
+              `${imgEntry.meta.name}: ${err instanceof Error ? err.message : 'failed to restore imagery.'}`,
+            );
+          }
+        }
 
         for (const entry of project.models ?? []) {
           const assetBytes = modelAssets.get(entry.meta.id);
@@ -337,6 +433,47 @@ export default function App() {
                 bytes: assetBytes,
               });
               restoredModels.push(restoredMeta);
+            } else if (
+              lower.endsWith('.tif') ||
+              lower.endsWith('.tiff') ||
+              entry.meta.format === 'tif'
+            ) {
+              const { result } = await parseDemTiffFile(
+                entry.sourceFileName,
+                assetBytes,
+                project.worldOrigin,
+              );
+              let drapedId: string | null = null;
+              let drapedMode: 'georeferenced' | 'stretched' | null = null;
+              if (entry.meta.drapedTextureId) {
+                const imgAsset = imageryAssetsRef.current.get(entry.meta.drapedTextureId);
+                if (imgAsset) {
+                  const drapeRes = applyImageryDrapeToDem(result.group, imgAsset);
+                  drapedId = entry.meta.drapedTextureId;
+                  drapedMode = drapeRes.mode;
+                }
+              }
+              const restoredMeta: ModelLayerMeta = {
+                ...result.meta,
+                id: entry.meta.id,
+                name: entry.meta.name,
+                visible: entry.meta.visible,
+                opacity: entry.meta.opacity,
+                verticalOffset: entry.meta.verticalOffset,
+                wireframe: entry.meta.wireframe,
+                drapedTextureId: drapedId,
+                drapedTextureMode: drapedMode,
+                stats: {
+                  ...result.meta.stats,
+                  textured: Boolean(drapedId),
+                },
+              };
+              modelObjectsRef.current.set(restoredMeta.id, result.group);
+              modelSourcesRef.current.set(restoredMeta.id, {
+                fileName: entry.sourceFileName,
+                bytes: assetBytes,
+              });
+              restoredModels.push(restoredMeta);
             } else {
               const parsed = await parseStandard3DModel(
                 entry.sourceFileName,
@@ -351,6 +488,9 @@ export default function App() {
                 opacity: entry.meta.opacity,
                 verticalOffset: entry.meta.verticalOffset,
                 wireframe: entry.meta.wireframe,
+                origin: entry.meta.origin ?? parsed.meta.origin,
+                spatialReference: entry.meta.spatialReference ?? parsed.meta.spatialReference,
+                notes: entry.meta.notes ?? parsed.meta.notes,
               };
               modelObjectsRef.current.set(restoredMeta.id, parsed.group);
               modelSourcesRef.current.set(restoredMeta.id, {
@@ -366,7 +506,7 @@ export default function App() {
           }
         }
 
-        const fallbackName = fileName.replace(/\.terraslpk$/i, '') || 'Untitled Project';
+        const fallbackName = fileName.replace(/\.(tvw|terraslpk)$/i, '') || 'Untitled Project';
         const restoredName = project.projectName?.trim() || fallbackName;
         const restoredKmls = project.kmlLayers ?? [];
         const restoredGeometry = project.geometryFeatures ?? [];
@@ -382,6 +522,7 @@ export default function App() {
         setAutoOrbitReverse(project.autoOrbitReverse ?? false);
 
         setModelLayers(restoredModels);
+        setImageryLayers(restoredImagery);
         setKmlLayers(restoredKmls);
         setGeometryFeatures(restoredGeometry);
         setHighlightedGeometryId(null);
@@ -460,7 +601,7 @@ export default function App() {
       } catch (err) {
         showToast(
           'error',
-          err instanceof Error ? err.message : 'Failed to open TerraSLPK project file.',
+          err instanceof Error ? err.message : 'Failed to open TerraView project file.',
         );
       } finally {
         setIsLoadingFiles(false);
@@ -469,7 +610,7 @@ export default function App() {
     [showToast],
   );
 
-  // Save current workspace into a self-contained .terraslpk project archive
+  // Save current workspace into a self-contained .tvw project archive
   const handleSaveProject = useCallback(async () => {
     if (isSavingProject || videoExportProgress?.active) return;
     setIsSavingProject(true);
@@ -491,6 +632,8 @@ export default function App() {
           : null,
         modelLayers,
         modelSources: modelSourcesRef.current,
+        imageryLayers,
+        imagerySources: imagerySourcesRef.current,
         kmlLayers,
         geometryFeatures,
         profile:
@@ -547,7 +690,7 @@ export default function App() {
     } catch (err) {
       showToast(
         'error',
-        err instanceof Error ? err.message : 'Failed to save TerraSLPK project file.',
+        err instanceof Error ? err.message : 'Failed to save TerraView project file.',
       );
     } finally {
       setIsSavingProject(false);
@@ -564,6 +707,7 @@ export default function App() {
     autoOrbitSpeed,
     autoOrbitReverse,
     modelLayers,
+    imageryLayers,
     kmlLayers,
     geometryFeatures,
     profileTitle,
@@ -582,17 +726,192 @@ export default function App() {
   ]);
   saveProjectHandlerRef.current = handleSaveProject;
 
+  // Export compact Web-Optimized Share Package (.tvw) with baked GLBs & compressed JPEG textures
+  const handleExportWebShare = useCallback(
+    async (preset: WebShareQualityPreset, visibleOnly: boolean) => {
+      if (isExportingWebShare || videoExportProgress?.active) return;
+      setIsExportingWebShare(true);
+      setWebShareStatus('Preparing scene...');
+      try {
+        const cam = viewportRef.current?.captureCurrentCamera();
+        const profileVerts = viewportRef.current?.getProfileVertices() ?? [];
+
+        const result = await exportWebOptimizedSharePackage({
+          projectName,
+          preset,
+          visibleModelsOnly: visibleOnly,
+          worldOrigin,
+          activeCrs,
+          elevationUnit,
+          verticalExaggeration,
+          showGrid,
+          autoOrbitSpeed,
+          autoOrbitReverse,
+          camera: cam
+            ? { position: cam.position, target: cam.target, fov: cam.fov }
+            : null,
+          modelLayers,
+          modelObjects: modelObjectsRef.current,
+          kmlLayers,
+          geometryFeatures,
+          profile:
+            profileVerts.length >= 2
+              ? {
+                  title: profileTitle,
+                  sampleCount: profileSampleCount,
+                  exportTheme: profileExportTheme,
+                  vertices: profileVerts,
+                  annotations: profileAnnotations,
+                }
+              : null,
+          video: {
+            keyframes: cameraKeyframes,
+            showCameraPath,
+            interpolation: cameraInterpolation,
+            loop: cameraPathLoop,
+            timingMode: videoTimingMode,
+            overallDuration: overallVideoDuration,
+            resolution: videoResolution,
+            fps: videoFps,
+          },
+          onProgress: (status) => setWebShareStatus(status),
+        });
+
+        if (window.desktopAPI?.saveProjectDialog) {
+          const savedPath = await window.desktopAPI.saveProjectDialog(result.fileName, result.bytes);
+          if (!savedPath) return;
+          const savedBase = savedPath.split(/[/\\]/).pop() ?? result.fileName;
+          setLastWebShareSummary({ fileName: savedBase, sizeBytes: result.bytes.byteLength });
+          showToast(
+            'info',
+            `Exported Web Share package ${savedBase} (${formatFileSize(result.bytes.byteLength)}).`,
+          );
+        } else {
+          const copy = new Uint8Array(result.bytes.byteLength);
+          copy.set(result.bytes);
+          const blob = new Blob([copy], { type: 'application/zip' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = result.fileName;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+          setLastWebShareSummary({ fileName: result.fileName, sizeBytes: result.bytes.byteLength });
+          showToast(
+            'info',
+            `Exported Web Share package ${result.fileName} (${formatFileSize(result.bytes.byteLength)}).`,
+          );
+        }
+      } catch (err) {
+        showToast(
+          'error',
+          err instanceof Error ? err.message : 'Failed to export Web Share package.',
+        );
+      } finally {
+        setIsExportingWebShare(false);
+        setWebShareStatus('');
+      }
+    },
+    [
+      isExportingWebShare,
+      videoExportProgress?.active,
+      projectName,
+      worldOrigin,
+      activeCrs,
+      elevationUnit,
+      verticalExaggeration,
+      showGrid,
+      autoOrbitSpeed,
+      autoOrbitReverse,
+      modelLayers,
+      kmlLayers,
+      geometryFeatures,
+      profileTitle,
+      profileSampleCount,
+      profileExportTheme,
+      profileAnnotations,
+      cameraKeyframes,
+      showCameraPath,
+      cameraInterpolation,
+      cameraPathLoop,
+      videoTimingMode,
+      overallVideoDuration,
+      videoResolution,
+      videoFps,
+      showToast,
+    ],
+  );
+
+  // Stream and open a remote .tvw scene from a URL (used by ?scene=... share links and Test Load)
+  const loadRemoteSceneFromUrl = useCallback(
+    async (rawUrl: string) => {
+      const normalized = normalizeDirectSceneUrl(rawUrl);
+      if (!normalized) return;
+      setRemoteSceneLoad({
+        active: true,
+        url: normalized,
+        loadedBytes: 0,
+        totalBytes: null,
+        error: null,
+      });
+      try {
+        const { fileName, bytes } = await fetchRemoteSceneArchive(
+          normalized,
+          (loadedBytes, totalBytes) => {
+            setRemoteSceneLoad((prev) =>
+              prev ? { ...prev, loadedBytes, totalBytes } : prev,
+            );
+          },
+        );
+        setRemoteSceneLoad(null);
+        await loadProjectFromBytes(fileName, bytes);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to download shared scene.';
+        setRemoteSceneLoad({
+          active: false,
+          url: normalized,
+          loadedBytes: 0,
+          totalBytes: null,
+          error: msg,
+        });
+      }
+    },
+    [loadProjectFromBytes],
+  );
+
+  // Automatically load ?scene=<url> (or ?project=<url>) when opening a TerraView share link
+  const initialSceneUrlHandledRef = useRef(false);
+  useEffect(() => {
+    if (initialSceneUrlHandledRef.current) return;
+    initialSceneUrlHandledRef.current = true;
+    const params = new URLSearchParams(window.location.search);
+    const sceneParam = params.get('scene') ?? params.get('project');
+    if (sceneParam && sceneParam.trim()) {
+      loadRemoteSceneFromUrl(sceneParam.trim());
+    }
+  }, [loadRemoteSceneFromUrl]);
+
+  const rawSourceBytes = useMemo(() => {
+    let total = 0;
+    for (const m of modelLayers) total += m.stats.fileSizeBytes;
+    for (const img of imageryLayers) total += img.fileSizeBytes;
+    for (const k of kmlLayers) total += k.fileSizeBytes;
+    return total;
+  }, [modelLayers, imageryLayers, kmlLayers]);
+
   const handleOpenProjectClick = useCallback(async () => {
     if (window.desktopAPI?.isElectron) {
       const paths = await window.desktopAPI.openFilesDialog();
       if (paths.length === 0) return;
-      const projPath = paths.find((p) => p.toLowerCase().endsWith('.terraslpk')) ?? paths[0];
+      const projPath = paths.find((p) => isProjectFileName(p)) ?? paths[0];
       try {
         const data = await window.desktopAPI.readFile(projPath);
-        if (data.name.toLowerCase().endsWith('.terraslpk')) {
+        if (isProjectFileName(data.name)) {
           await loadProjectFromBytes(data.name, new Uint8Array(data.bytes));
         } else {
-          showToast('error', 'Please select a .terraslpk project file.');
+          showToast('error', 'Please select a .tvw project file.');
         }
       } catch (err) {
         showToast('error', err instanceof Error ? err.message : 'Unable to read project file.');
@@ -613,10 +932,16 @@ export default function App() {
   const handleNewProject = useCallback(() => {
     if (videoExportProgress?.active) return;
     for (const obj of modelObjectsRef.current.values()) {
+      applyImageryDrapeToDem(obj, null);
       disposeObject3D(obj);
     }
     modelObjectsRef.current.clear();
     modelSourcesRef.current.clear();
+    for (const imgAsset of imageryAssetsRef.current.values()) {
+      imgAsset.texture.dispose();
+    }
+    imageryAssetsRef.current.clear();
+    imagerySourcesRef.current.clear();
 
     setProjectName('Untitled Project');
     setWorldOrigin({ lat: 0, lon: 0, alt: 0 });
@@ -625,6 +950,7 @@ export default function App() {
     setShowGrid(true);
     setAutoOrbit(false);
     setModelLayers([]);
+    setImageryLayers([]);
     setKmlLayers([]);
     setGeometryFeatures([]);
     setDraftGeometryVertices([]);
@@ -650,11 +976,14 @@ export default function App() {
 
   // Process imported binary buffers (from web file picker, drag-and-drop, or Electron native dialog)
   const importFileEntries = useCallback(
-    async (files: { name: string; bytes: Uint8Array }[]) => {
+    async (
+      files: { name: string; bytes: Uint8Array }[],
+      options?: { targetDemId?: string | null },
+    ) => {
       if (files.length === 0) return;
 
-      // If a .terraslpk project file is dropped or selected, load the full project
-      const projectEntry = files.find((f) => f.name.toLowerCase().endsWith('.terraslpk'));
+      // If a .tvw project file is dropped or selected, load the full project
+      const projectEntry = files.find((f) => isProjectFileName(f.name));
       if (projectEntry) {
         await loadProjectFromBytes(projectEntry.name, projectEntry.bytes);
         return;
@@ -662,19 +991,80 @@ export default function App() {
 
       setIsLoadingFiles(true);
 
+      const targetDemId = options?.targetDemId ?? null;
       const hasExistingLayers = modelLayers.length > 0 || kmlLayers.length > 0;
       let currentOrigin: GeoPoint | null = hasExistingLayers ? worldOrigin : null;
 
       const addedModels: ModelLayerMeta[] = [];
+      const addedImagery: ParsedImageryAsset[] = [];
       const addedKmls: KmlLayerMeta[] = [];
       const errors: string[] = [];
+      const notes: string[] = [];
 
-      // Sort so .slpk / 3D models establish geolocation origin before KML/KMZ overlays
-      const sorted = [...files].sort((a, b) => {
-        const aIsModel = /\.(slpk|glb|gltf|obj)$/i.test(a.name) ? 0 : 1;
-        const bIsModel = /\.(slpk|glb|gltf|obj)$/i.test(b.name) ? 0 : 1;
-        return aIsModel - bIsModel;
+      // 1. Collect companion world files (.jgw/.jpgw/.tfw/.wld) and projection files (.prj)
+      const textDecoder = new TextDecoder('utf-8');
+      const worldFilesByStem = new Map<string, { name: string; text: string }>();
+      const prjFilesByStem = new Map<string, string>();
+      const nonSidecarFiles: { name: string; bytes: Uint8Array }[] = [];
+
+      for (const entry of files) {
+        if (isWorldFileName(entry.name)) {
+          worldFilesByStem.set(getFileStem(entry.name), {
+            name: entry.name,
+            text: textDecoder.decode(entry.bytes),
+          });
+        } else if (isPrjFileName(entry.name)) {
+          prjFilesByStem.set(getFileStem(entry.name), textDecoder.decode(entry.bytes));
+        } else {
+          nonSidecarFiles.push(entry);
+        }
+      }
+
+      const usedWorldStems = new Set<string>();
+      const singleUnmatchedWorld =
+        worldFilesByStem.size === 1 ? Array.from(worldFilesByStem.entries())[0] : null;
+      const singlePrjText = prjFilesByStem.size === 1 ? Array.from(prjFilesByStem.values())[0] : undefined;
+
+      // 2. Pre-classify .tif/.tiff files (elevation DEM vs RGB orthophoto imagery)
+      const tiffKinds = new Map<string, 'dem' | 'rgb'>();
+      for (const entry of nonSidecarFiles) {
+        const lower = entry.name.toLowerCase();
+        if (lower.endsWith('.tif') || lower.endsWith('.tiff')) {
+          if (targetDemId) {
+            tiffKinds.set(entry.name, 'rgb');
+          } else {
+            try {
+              tiffKinds.set(entry.name, await inspectTiffKind(entry.bytes));
+            } catch {
+              tiffKinds.set(entry.name, 'dem');
+            }
+          }
+        }
+      }
+
+      // Sort: 3D models & DEMs first (so they establish origin & exist for auto-draping), then imagery, then KML
+      const sorted = [...nonSidecarFiles].sort((a, b) => {
+        const rank = (name: string) => {
+          const lower = name.toLowerCase();
+          if (lower.endsWith('.slpk') || lower.endsWith('.glb') || lower.endsWith('.gltf') || lower.endsWith('.obj')) {
+            return 0;
+          }
+          if (lower.endsWith('.tif') || lower.endsWith('.tiff')) {
+            return tiffKinds.get(name) === 'rgb' ? 1 : 0;
+          }
+          if (isJpgFileName(name)) return 1;
+          return 2;
+        };
+        return rank(a.name) - rank(b.name);
       });
+
+      const imageFileCount = nonSidecarFiles.filter((f) => {
+        const lower = f.name.toLowerCase();
+        return (
+          isJpgFileName(f.name) ||
+          ((lower.endsWith('.tif') || lower.endsWith('.tiff')) && tiffKinds.get(f.name) === 'rgb')
+        );
+      }).length;
 
       for (const entry of sorted) {
         const lower = entry.name.toLowerCase();
@@ -692,13 +1082,76 @@ export default function App() {
               bytes: entry.bytes,
             });
             addedModels.push(result.meta);
+          } else if (lower.endsWith('.tif') || lower.endsWith('.tiff')) {
+            const kind = tiffKinds.get(entry.name) ?? 'dem';
+            if (kind === 'rgb') {
+              const stem = getFileStem(entry.name);
+              const matchedWorld =
+                worldFilesByStem.get(stem) ??
+                (imageFileCount === 1 && singleUnmatchedWorld ? singleUnmatchedWorld[1] : undefined);
+              if (matchedWorld) usedWorldStems.add(getFileStem(matchedWorld.name));
+              const matchedPrj = prjFilesByStem.get(stem) ?? (imageFileCount === 1 ? singlePrjText : undefined);
+
+              const parsedImg = await parseRgbTiffImagery(
+                entry.name,
+                entry.bytes,
+                matchedWorld?.text,
+                matchedWorld?.name,
+                matchedPrj,
+              );
+              imageryAssetsRef.current.set(parsedImg.meta.id, parsedImg);
+              imagerySourcesRef.current.set(parsedImg.meta.id, {
+                fileName: entry.name,
+                bytes: entry.bytes,
+                worldFileName: matchedWorld?.name,
+                worldFileText: matchedWorld?.text,
+                prjText: matchedPrj,
+              });
+              addedImagery.push(parsedImg);
+            } else {
+              const { result, suggestedOrigin } = await parseDemTiffFile(
+                entry.name,
+                entry.bytes,
+                currentOrigin,
+              );
+              currentOrigin = suggestedOrigin;
+              modelObjectsRef.current.set(result.meta.id, result.group);
+              modelSourcesRef.current.set(result.meta.id, {
+                fileName: entry.name,
+                bytes: entry.bytes,
+              });
+              addedModels.push(result.meta);
+            }
+          } else if (isJpgFileName(entry.name)) {
+            const stem = getFileStem(entry.name);
+            const matchedWorld =
+              worldFilesByStem.get(stem) ??
+              (imageFileCount === 1 && singleUnmatchedWorld ? singleUnmatchedWorld[1] : undefined);
+            if (matchedWorld) usedWorldStems.add(getFileStem(matchedWorld.name));
+            const matchedPrj = prjFilesByStem.get(stem) ?? (imageFileCount === 1 ? singlePrjText : undefined);
+
+            const parsedImg = await parseJpgWithWorldFile(
+              entry.name,
+              entry.bytes,
+              matchedWorld?.text,
+              matchedWorld?.name,
+              matchedPrj,
+            );
+            imageryAssetsRef.current.set(parsedImg.meta.id, parsedImg);
+            imagerySourcesRef.current.set(parsedImg.meta.id, {
+              fileName: entry.name,
+              bytes: entry.bytes,
+              worldFileName: matchedWorld?.name,
+              worldFileText: matchedWorld?.text,
+              prjText: matchedPrj,
+            });
+            addedImagery.push(parsedImg);
           } else if (lower.endsWith('.kml') || lower.endsWith('.kmz')) {
             const kmlLayer = await parseKmlOrKmzFile(
               entry.name,
               entry.bytes,
               kmlLayers.length + addedKmls.length,
             );
-            // If no origin has been anchored yet, anchor scene origin to the KML center
             if (!currentOrigin) {
               currentOrigin = kmlLayer.center;
             }
@@ -717,7 +1170,9 @@ export default function App() {
             });
             addedModels.push(parsed.meta);
           } else {
-            errors.push(`${entry.name}: unsupported format (use .terraslpk, .slpk, .kml, .kmz, .glb, .gltf, or .obj).`);
+            errors.push(
+              `${entry.name}: unsupported format (use .tvw, .slpk, .tif, .tiff, .jpg + .jgw, .kml, .kmz, .glb, .gltf, or .obj).`,
+            );
           }
         } catch (err) {
           errors.push(
@@ -726,12 +1181,133 @@ export default function App() {
         }
       }
 
+      // 3. Handle any standalone world files (.jgw/.tfw/.wld) dropped after an image was already imported
+      const updatedExistingImagery = new Map<string, ImageryTextureMeta>();
+      for (const [stem, wf] of worldFilesByStem.entries()) {
+        if (usedWorldStems.has(stem)) continue;
+        // Find matching existing imagery layer by stem, or sole unreferenced JPG/TIFF
+        const existingList = Array.from(imageryAssetsRef.current.values());
+        const match =
+          existingList.find((a) => getFileStem(a.meta.name) === stem) ??
+          (existingList.length === 1 && !existingList[0].meta.hasWorldFile ? existingList[0] : undefined);
+        if (match) {
+          const upgraded = attachWorldFileToImagery(match, wf.text, wf.name);
+          if (upgraded) {
+            imageryAssetsRef.current.set(upgraded.meta.id, upgraded);
+            const src = imagerySourcesRef.current.get(upgraded.meta.id);
+            if (src) {
+              imagerySourcesRef.current.set(upgraded.meta.id, {
+                ...src,
+                worldFileName: wf.name,
+                worldFileText: wf.text,
+              });
+            }
+            updatedExistingImagery.set(upgraded.meta.id, upgraded.meta);
+            notes.push(`Attached ${wf.name} to "${upgraded.meta.name}"`);
+          } else {
+            errors.push(`${wf.name}: invalid world file (expected 6 numeric affine lines).`);
+          }
+        } else {
+          errors.push(
+            `${wf.name}: import the matching .jpg or .tif image together with this world file.`,
+          );
+        }
+      }
+
+      // 4. Auto-drape newly imported imagery onto target DEM (or matching overlapping / sole DEM),
+      //    and re-drape any DEMs whose existing imagery just received a .jgw world file.
+      const combinedModels = [...modelLayers, ...addedModels];
+      const demModels = combinedModels.filter((m) => m.format === 'tif');
+      const demDrapeUpdates = new Map<
+        string,
+        { drapedTextureId: string; drapedTextureMode: 'georeferenced' | 'stretched' | null }
+      >();
+
+      // Re-apply upgraded existing imagery to any DEM currently using it
+      if (updatedExistingImagery.size > 0) {
+        for (const dem of demModels) {
+          if (dem.drapedTextureId && updatedExistingImagery.has(dem.drapedTextureId)) {
+            const demObj = modelObjectsRef.current.get(dem.id);
+            const asset = imageryAssetsRef.current.get(dem.drapedTextureId);
+            if (demObj && asset) {
+              const res = applyImageryDrapeToDem(demObj, asset);
+              demDrapeUpdates.set(dem.id, {
+                drapedTextureId: asset.meta.id,
+                drapedTextureMode: res.mode,
+              });
+            }
+          }
+        }
+      }
+
+      // Drape newly added imagery
+      for (const imgAsset of addedImagery) {
+        let chosenDem: ModelLayerMeta | undefined;
+        if (targetDemId) {
+          chosenDem = demModels.find((m) => m.id === targetDemId);
+        } else {
+          // Prefer a DEM that geographically overlaps this imagery
+          chosenDem =
+            demModels.find((m) => {
+              const obj = modelObjectsRef.current.get(m.id);
+              return obj ? doesImageryOverlapDem(obj, imgAsset) : false;
+            }) ??
+            (demModels.length === 1 ? demModels[0] : undefined);
+        }
+
+        if (chosenDem) {
+          const demObj = modelObjectsRef.current.get(chosenDem.id);
+          if (demObj) {
+            const drapeRes = applyImageryDrapeToDem(demObj, imgAsset);
+            demDrapeUpdates.set(chosenDem.id, {
+              drapedTextureId: imgAsset.meta.id,
+              drapedTextureMode: drapeRes.mode,
+            });
+            notes.push(
+              `Draped "${imgAsset.meta.name}" onto DEM "${chosenDem.name}" (${
+                drapeRes.mode === 'georeferenced'
+                  ? `georeferenced · ${Math.round(drapeRes.coveragePercent)}% cover`
+                  : 'fitted to DEM bounds'
+              })`,
+            );
+          }
+        } else if (demModels.length === 0) {
+          notes.push(
+            `Loaded imagery "${imgAsset.meta.name}" — import a DEM (.tif) to drape it onto 3D terrain`,
+          );
+        } else {
+          notes.push(
+            `Loaded imagery "${imgAsset.meta.name}" — choose it in any DEM layer's Drape Texture menu`,
+          );
+        }
+      }
+
       if (currentOrigin) {
         setWorldOrigin(currentOrigin);
       }
-      if (addedModels.length > 0) {
-        setModelLayers((prev) => [...prev, ...addedModels]);
+
+      if (addedModels.length > 0 || demDrapeUpdates.size > 0) {
+        setModelLayers((prev) =>
+          [...prev, ...addedModels].map((m) => {
+            const upd = demDrapeUpdates.get(m.id);
+            if (!upd) return m;
+            return {
+              ...m,
+              drapedTextureId: upd.drapedTextureId,
+              drapedTextureMode: upd.drapedTextureMode,
+              stats: { ...m.stats, textured: true },
+            };
+          }),
+        );
       }
+
+      if (addedImagery.length > 0 || updatedExistingImagery.size > 0) {
+        setImageryLayers((prev) => [
+          ...prev.map((item) => updatedExistingImagery.get(item.id) ?? item),
+          ...addedImagery.map((a) => a.meta),
+        ]);
+      }
+
       if (addedKmls.length > 0) {
         setKmlLayers((prev) => [...prev, ...addedKmls]);
       }
@@ -753,13 +1329,21 @@ export default function App() {
 
       if (errors.length > 0) {
         showToast('error', errors.join(' '));
-      } else if (addedModels.length > 0 || addedKmls.length > 0) {
+      } else if (
+        addedModels.length > 0 ||
+        addedKmls.length > 0 ||
+        addedImagery.length > 0 ||
+        notes.length > 0
+      ) {
         const summaryParts: string[] = [];
         if (addedModels.length > 0) {
           const m = addedModels[0];
           summaryParts.push(
             `Loaded ${addedModels.length} 3D model${addedModels.length > 1 ? 's' : ''} at ${formatLat(m.origin.lat)}, ${formatLon(m.origin.lon)}`,
           );
+        }
+        if (notes.length > 0) {
+          summaryParts.push(...notes);
         }
         if (addedKmls.length > 0) {
           const totalFeats = addedKmls.reduce((sum, l) => sum + l.features.length, 0);
@@ -856,6 +1440,110 @@ export default function App() {
     setDockCollapsed(false);
   };
 
+  const handleDrapeImageUploadClick = useCallback(
+    async (demId: string) => {
+      if (window.desktopAPI?.isElectron) {
+        const paths = await window.desktopAPI.openFilesDialog();
+        if (paths.length === 0) return;
+        const entries: { name: string; bytes: Uint8Array }[] = [];
+        for (const p of paths) {
+          try {
+            const data = await window.desktopAPI.readFile(p);
+            entries.push({ name: data.name, bytes: new Uint8Array(data.bytes) });
+          } catch (err) {
+            showToast('error', err instanceof Error ? err.message : 'Unable to read selected file.');
+          }
+        }
+        if (entries.length > 0) {
+          await importFileEntries(entries, { targetDemId: demId });
+        }
+        return;
+      }
+      pendingDrapeDemIdRef.current = demId;
+      drapeFileInputRef.current?.click();
+    },
+    [importFileEntries, showToast],
+  );
+
+  const handleDrapeFileInputChange = async (ev: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = ev.target.files;
+    const targetDemId = pendingDrapeDemIdRef.current;
+    pendingDrapeDemIdRef.current = null;
+    if (!fileList || fileList.length === 0) return;
+    const entries: { name: string; bytes: Uint8Array }[] = [];
+    for (let i = 0; i < fileList.length; i++) {
+      const f = fileList[i];
+      const buf = await f.arrayBuffer();
+      entries.push({ name: f.name, bytes: new Uint8Array(buf) });
+    }
+    ev.target.value = '';
+    await importFileEntries(entries, { targetDemId });
+  };
+
+  const handleAssignDemDrapeTexture = useCallback(
+    (demId: string, imageryId: string | null) => {
+      const demObj = modelObjectsRef.current.get(demId);
+      if (!demObj) return;
+      const asset = imageryId ? (imageryAssetsRef.current.get(imageryId) ?? null) : null;
+      const res = applyImageryDrapeToDem(demObj, asset);
+
+      setModelLayers((prev) =>
+        prev.map((m) =>
+          m.id === demId
+            ? {
+                ...m,
+                drapedTextureId: asset ? asset.meta.id : null,
+                drapedTextureMode: res.mode,
+                stats: { ...m.stats, textured: Boolean(asset) },
+              }
+            : m,
+        ),
+      );
+
+      if (asset) {
+        const demName = modelLayers.find((m) => m.id === demId)?.name ?? 'DEM';
+        showToast(
+          'info',
+          `Draped "${asset.meta.name}" onto "${demName}" (${
+            res.mode === 'georeferenced'
+              ? `georeferenced · ${Math.round(res.coveragePercent)}% cover`
+              : 'fitted to DEM bounds'
+          }).`,
+        );
+      }
+    },
+    [modelLayers, showToast],
+  );
+
+  const handleRemoveImageryLayer = useCallback((imageryId: string) => {
+    // Detach from any DEM layers currently using this imagery before disposing GPU texture
+    for (const [modelId, obj] of modelObjectsRef.current.entries()) {
+      const layer = modelLayers.find((m) => m.id === modelId);
+      if (layer?.drapedTextureId === imageryId) {
+        applyImageryDrapeToDem(obj, null);
+      }
+    }
+    setModelLayers((prev) =>
+      prev.map((m) =>
+        m.drapedTextureId === imageryId
+          ? {
+              ...m,
+              drapedTextureId: null,
+              drapedTextureMode: null,
+              stats: { ...m.stats, textured: false },
+            }
+          : m,
+      ),
+    );
+    const asset = imageryAssetsRef.current.get(imageryId);
+    if (asset) {
+      asset.texture.dispose();
+      imageryAssetsRef.current.delete(imageryId);
+    }
+    imagerySourcesRef.current.delete(imageryId);
+    setImageryLayers((prev) => prev.filter((img) => img.id !== imageryId));
+  }, [modelLayers]);
+
   const handleUpdateModelLayer = (id: string, patch: Partial<ModelLayerMeta>) => {
     setModelLayers((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)));
   };
@@ -863,6 +1551,8 @@ export default function App() {
   const handleRemoveModelLayer = (id: string) => {
     const obj = modelObjectsRef.current.get(id);
     if (obj) {
+      // Detach any shared imagery texture so removing a DEM never disposes the imagery library texture
+      applyImageryDrapeToDem(obj, null);
       disposeObject3D(obj);
       modelObjectsRef.current.delete(id);
     }
@@ -1037,7 +1727,7 @@ export default function App() {
       );
 
       const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-      const filename = `TerraSLPK_Flythrough_${stamp}.${result.extension}`;
+      const filename = `TerraView_Flythrough_${stamp}.${result.extension}`;
       const url = URL.createObjectURL(result.blob);
       const a = document.createElement('a');
       a.href = url;
@@ -1344,15 +2034,24 @@ export default function App() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".terraslpk,.slpk,.kml,.kmz,.glb,.gltf,.obj"
+        accept=".tvw,.terraslpk,.slpk,.tif,.tiff,.jpg,.jpeg,.jgw,.jpgw,.jpegw,.tfw,.tifw,.tiffw,.wld,.prj,.kml,.kmz,.glb,.gltf,.obj"
         onChange={handleFileInputChange}
         className="hidden"
       />
-      {/* Hidden dedicated .terraslpk project picker */}
+      {/* Hidden DEM drape imagery picker (RGB GeoTIFF or JPG + JGW world file) */}
+      <input
+        ref={drapeFileInputRef}
+        type="file"
+        multiple
+        accept=".tif,.tiff,.jpg,.jpeg,.jgw,.jpgw,.jpegw,.tfw,.tifw,.tiffw,.wld,.prj"
+        onChange={handleDrapeFileInputChange}
+        className="hidden"
+      />
+      {/* Hidden dedicated .tvw project picker */}
       <input
         ref={projectFileInputRef}
         type="file"
-        accept=".terraslpk"
+        accept=".tvw,.terraslpk"
         onChange={handleProjectFileInputChange}
         className="hidden"
       />
@@ -1364,7 +2063,7 @@ export default function App() {
           className="text-lg font-semibold tracking-tight text-slate-50 whitespace-nowrap shrink-0"
           style={{ fontFamily: 'var(--font-display)' }}
         >
-          TerraSLPK
+          TerraView
         </span>
 
         {/* Zone 2: Single-line Navigation Links */}
@@ -1483,6 +2182,10 @@ export default function App() {
           onSaveProject={handleSaveProject}
           onOpenProject={handleOpenProjectClick}
           onNewProject={handleNewProject}
+          onOpenShareModal={() => {
+            setLastWebShareSummary(null);
+            setShareModalOpen(true);
+          }}
           activeTab={activeTab}
           onTabChange={setActiveTab}
           collapsed={dockCollapsed}
@@ -1540,10 +2243,14 @@ export default function App() {
           onHighlightGeometry={setHighlightedGeometryId}
           onFocusGeometry={(feat) => viewportRef.current?.focusGeometryFeature(feat)}
           modelLayers={modelLayers}
+          imageryLayers={imageryLayers}
           kmlLayers={kmlLayers}
           onUpdateModelLayer={handleUpdateModelLayer}
           onRemoveModelLayer={handleRemoveModelLayer}
           onFocusModelLayer={(layer) => viewportRef.current?.focusModelById(layer.id)}
+          onAssignDemDrapeTexture={handleAssignDemDrapeTexture}
+          onUploadDemDrapeImage={handleDrapeImageUploadClick}
+          onRemoveImageryLayer={handleRemoveImageryLayer}
           onUpdateKmlLayer={handleUpdateKmlLayer}
           onRemoveKmlLayer={handleRemoveKmlLayer}
           onFocusKmlLayer={(layer) =>
@@ -1647,10 +2354,104 @@ export default function App() {
               Drop Project Files, 3D Models, or KML/KMZ Overlays
             </div>
             <p className="text-xs text-slate-300">
-              Supports .terraslpk projects, .slpk scene layer packages, .kml / .kmz linework, .glb, .gltf, and .obj
+              Supports .tvw projects, .slpk scene packages, .tif / .tiff DEMs &amp; RGB orthophotos, .jpg + .jgw world files, .kml / .kmz linework, .glb, .gltf, and .obj
             </p>
           </div>
         )}
+
+        {/* Remote ?scene= Link Download Progress & Graceful CORS Fallback Overlay */}
+        {remoteSceneLoad && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+            <div className="w-full max-w-md rounded-xl border border-slate-700/80 bg-[#101620] p-5 text-slate-100 shadow-2xl flex flex-col gap-3">
+              {remoteSceneLoad.active ? (
+                <>
+                  <div className="text-sm font-semibold text-white">Loading Shared 3D Scene...</div>
+                  <div className="text-xs font-mono text-slate-400 truncate">
+                    {remoteSceneLoad.url}
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-sky-400 transition-all duration-150"
+                      style={{
+                        width: remoteSceneLoad.totalBytes
+                          ? `${Math.min(100, Math.round((remoteSceneLoad.loadedBytes / remoteSceneLoad.totalBytes) * 100))}%`
+                          : '45%',
+                      }}
+                    />
+                  </div>
+                  <div className="text-xs font-mono tabular-nums text-slate-300">
+                    {formatFileSize(remoteSceneLoad.loadedBytes)}
+                    {remoteSceneLoad.totalBytes
+                      ? ` / ${formatFileSize(remoteSceneLoad.totalBytes)} (${Math.min(100, Math.round((remoteSceneLoad.loadedBytes / remoteSceneLoad.totalBytes) * 100))}%)`
+                      : ' downloaded...'}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-rose-200">
+                      Could Not Stream Shared Scene Directly
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRemoteSceneLoad(null)}
+                      aria-label="Close notice"
+                      className="p-1 rounded text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    The file host blocked direct browser loading (CORS) or the link could not be reached.
+                    Download the <span className="font-mono text-slate-100">.tvw</span> file below and
+                    open or drop it directly into TerraView.
+                  </p>
+                  <div className="text-[11px] font-mono text-rose-300/90 break-all">
+                    {remoteSceneLoad.error}
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <a
+                      href={remoteSceneLoad.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400 transition-colors"
+                    >
+                      Download .tvw File
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRemoteSceneLoad(null);
+                        handleOpenProjectClick();
+                      }}
+                      className="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 border border-slate-700 text-slate-200 hover:text-white cursor-pointer"
+                    >
+                      Open Downloaded File
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Package & Share Scene Modal */}
+        <ShareSceneModal
+          open={shareModalOpen}
+          onClose={() => setShareModalOpen(false)}
+          projectName={projectName}
+          rawSourceBytes={rawSourceBytes}
+          visibleLayerCount={
+            modelLayers.filter((m) => m.visible).length +
+            kmlLayers.filter((k) => k.visible).length
+          }
+          totalLayerCount={modelLayers.length + kmlLayers.length}
+          isExporting={isExportingWebShare}
+          exportStatus={webShareStatus}
+          lastExportSummary={lastWebShareSummary}
+          onExportWebShare={handleExportWebShare}
+          onTestLoadSceneUrl={loadRemoteSceneFromUrl}
+        />
       </main>
     </div>
   );

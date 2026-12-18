@@ -45,7 +45,7 @@ jobs:
       - name: Upload Windows EXE Artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: TerraSLPK-Windows-x64
+          name: TerraView-Windows-x64
           path: |
             release/*.exe
             release/*.blockmap

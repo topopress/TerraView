@@ -48,6 +48,7 @@ export interface CrsConverter {
   verticalUnitLabel: string;
   info: SpatialReferenceInfo;
   toWgs84: (x: number, y: number, z: number) => GeoPoint;
+  fromWgs84?: (lon: number, lat: number) => [number, number] | null;
 }
 
 const GEOGRAPHIC_WKIDS = new Set([4326, 4269, 4490, 4258, 4612, 4322, 4167, 4283, 4674]);
@@ -206,6 +207,17 @@ export function webMercatorToWgs84(x: number, y: number, z = 0): GeoPoint {
   return { lat, lon, alt: z };
 }
 
+/**
+ * Convert WGS84 degrees to Web Mercator (EPSG:3857) meters.
+ */
+export function wgs84ToWebMercator(lon: number, lat: number): [number, number] {
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
+  const x = (lon / 180) * 20037508.342789244;
+  const y =
+    (Math.log(Math.tan(((90 + clampedLat) * Math.PI) / 360)) / Math.PI) * 20037508.342789244;
+  return [x, y];
+}
+
 function getUtmProjString(wkid: number): string | null {
   if (wkid >= 32601 && wkid <= 32660) {
     const zone = wkid - 32600;
@@ -335,6 +347,7 @@ export function createI3sCrsConverter(spatialRef?: {
       verticalUnitLabel: vert.label,
       info: getSpatialReferenceInfo(wkid, vcsWkid),
       toWgs84: (x, y, z) => ({ lat: y, lon: x, alt: z * vert.scale }),
+      fromWgs84: (lon, lat) => [lon, lat],
     };
   }
 
@@ -351,6 +364,7 @@ export function createI3sCrsConverter(spatialRef?: {
       verticalUnitLabel: vert.label,
       info: getSpatialReferenceInfo(wkid, vcsWkid),
       toWgs84: (x, y, z) => webMercatorToWgs84(x, y, z * vert.scale),
+      fromWgs84: (lon, lat) => wgs84ToWebMercator(lon, lat),
     };
   }
 
@@ -385,6 +399,10 @@ export function createI3sCrsConverter(spatialRef?: {
               alt: z * vert.scale,
             };
           },
+          fromWgs84: (lon, lat) => {
+            const [x, y] = converter.inverse([lon, lat]);
+            return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+          },
         };
       } catch {
         // Try next candidate
@@ -409,6 +427,10 @@ export function createI3sCrsConverter(spatialRef?: {
       toWgs84: (x, y, z) => {
         const [lon, lat] = converter.forward([x, y]);
         return { lat, lon, alt: z * vert.scale };
+      },
+      fromWgs84: (lon, lat) => {
+        const [x, y] = converter.inverse([lon, lat]);
+        return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
       },
     };
   }
@@ -438,6 +460,10 @@ export function createI3sCrsConverter(spatialRef?: {
         toWgs84: (x, y, z) => {
           const [lon, lat] = converter.forward([x, y]);
           return { lat, lon, alt: z * vert.scale };
+        },
+        fromWgs84: (lon, lat) => {
+          const [x, y] = converter.inverse([lon, lat]);
+          return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
         },
       };
     } catch {

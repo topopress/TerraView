@@ -707,7 +707,7 @@ export function exportProfileToPdf(
   pdf.setProperties({
     title: profile.title || '3D Elevation Profile',
     subject: 'Georeferenced 3D Surface Elevation Profile',
-    creator: 'TerraSLPK',
+    creator: 'TerraView',
   });
 
   const pageW = pdf.internal.pageSize.getWidth();
