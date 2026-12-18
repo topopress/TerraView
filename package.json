@@ -2,6 +2,7 @@
   "name": "terraslpk",
   "private": true,
   "version": "1.0.0",
+  "author": "TerraSLPK",
   "description": "Geospatial 3D .slpk model and elevated KML/KMZ linework viewer for Windows and Web",
   "main": "electron/main.cjs",
   "type": "module",

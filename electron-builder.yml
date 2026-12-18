@@ -19,7 +19,6 @@ win:
     - target: portable
       arch:
         - x64
-  artifactName: "${productName}-${version}-${arch}-${target}.${ext}"
 fileAssociations:
   - ext: slpk
     name: Esri Scene Layer Package
@@ -31,10 +30,11 @@ fileAssociations:
     name: Zipped Keyhole Markup Language
     description: Geospatial 3D KMZ Overlay
 nsis:
+  artifactName: "${productName}-${version}-${arch}-Setup.${ext}"
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: TerraSLPK
 portable:
-  artifactName: "${productName}-${version}-Portable.${ext}"
+  artifactName: "${productName}-${version}-${arch}-Portable.${ext}"
