@@ -1,0 +1,6 @@
+{
+  "name": "TerraSLPK — Geospatial 3D & KML Viewer",
+  "description": "Windows desktop and web geospatial 3D viewer for georeferenced .slpk scene layer packages and elevated KML/KMZ linework overlays.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

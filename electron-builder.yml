@@ -1,0 +1,37 @@
+appId: com.terraslpk.geospatialviewer
+productName: TerraSLPK
+copyright: Copyright © 2026 TerraSLPK
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+asar: true
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: "${productName}-${version}-${arch}-${target}.${ext}"
+fileAssociations:
+  - ext: slpk
+    name: Esri Scene Layer Package
+    description: Geospatial 3D Scene Layer Package
+  - ext: kml
+    name: Keyhole Markup Language
+    description: Geospatial 3D KML Overlay
+  - ext: kmz
+    name: Zipped Keyhole Markup Language
+    description: Geospatial 3D KMZ Overlay
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: TerraSLPK
+portable:
+  artifactName: "${productName}-${version}-Portable.${ext}"
