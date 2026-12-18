@@ -23,13 +23,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v5
         with:
-          node-version: 20
-          cache: npm
+          node-version: 22
 
       - name: Install application dependencies
         run: npm install
@@ -44,7 +43,7 @@ jobs:
         run: npx electron-builder --win --x64 --config electron-builder.yml --publish never
 
       - name: Upload Windows EXE Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: TerraSLPK-Windows-x64
           path: |

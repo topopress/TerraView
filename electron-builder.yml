@@ -1,12 +1,15 @@
 appId: com.terraslpk.geospatialviewer
 productName: TerraSLPK
 copyright: Copyright © 2026 TerraSLPK
+electronVersion: "33.4.0"
+npmRebuild: false
 directories:
   output: release
 files:
   - dist/**/*
   - electron/**/*
   - package.json
+  - "!node_modules/**/*"
 asar: true
 win:
   target:
