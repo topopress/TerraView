@@ -516,13 +516,14 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
       const hoverReticle = createVertexReticleSprite();
       scene.add(hoverReticle);
 
-      // Interactive OrbitControls (Middle-drag Pan; Left-drag Pivot Orbit & Wheel/Right-drag Infinite Zoom handled below)
+      // Interactive OrbitControls (Touch: 1-finger Orbit, 2-finger Pan & Pinch Zoom; Mouse: Middle-drag Pan)
+      // Desktop Left-drag Pivot Orbit & Wheel/Right-drag Infinite Zoom are handled by custom mouse listeners below.
       const controls = new OrbitControls(camera, renderer.domElement);
       controls.target.set(6, 4, -18);
       controls.enableDamping = !isSoftwareGl;
       controls.dampingFactor = 0.075;
-      controls.enableZoom = false;
-      controls.enableRotate = false;
+      controls.enableZoom = true;
+      controls.enableRotate = true;
       controls.enablePan = true;
       controls.screenSpacePanning = true;
       controls.minDistance = 0.0001;
@@ -536,6 +537,10 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         LEFT: null as unknown as THREE.MOUSE,
         MIDDLE: THREE.MOUSE.PAN,
         RIGHT: null as unknown as THREE.MOUSE,
+      };
+      controls.touches = {
+        ONE: THREE.TOUCH.ROTATE,
+        TWO: THREE.TOUCH.DOLLY_PAN,
       };
       controls.update();
 
@@ -727,9 +732,13 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
           requestRender();
         }
       };
+      const onControlChange = () => {
+        updateDynamicNearPlane(camera.position.distanceTo(controls.target));
+        requestRender();
+      };
       controls.addEventListener('start', onControlStart);
       controls.addEventListener('end', onControlEnd);
-      controls.addEventListener('change', requestRender);
+      controls.addEventListener('change', onControlChange);
 
       const resolution = new THREE.Vector2(width, height);
       const measurePoints: { local: THREE.Vector3; geo: GeoPoint }[] = [];
@@ -1175,6 +1184,8 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
       const onWheel = (ev: WheelEvent) => {
         if (!controls.enabled) return;
         ev.preventDefault();
+        // Prevent OrbitControls' bubble-phase wheel listener from double-zooming while keeping touch pinch zoom enabled
+        ev.stopImmediatePropagation();
 
         const hasRay = computeCursorRayDir(ev.clientX, ev.clientY, _zoomRayDir);
         if (!hasRay) return;
@@ -1302,6 +1313,8 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
       };
 
       const onPointerMove = (ev: PointerEvent) => {
+        // Touch gestures are handled natively by OrbitControls (1-finger orbit, 2-finger pan/pinch)
+        if (ev.pointerType === 'touch') return;
         // Skip expensive hover raycasting during active camera drags
         if (isLeftOrbiting || isRightZooming || isUserDragging) return;
 
@@ -1344,6 +1357,8 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
       const onPointerDown = (ev: PointerEvent) => {
         pointerDownPos = { x: ev.clientX, y: ev.clientY };
         if (!controls.enabled) return;
+        // Let OrbitControls handle all touch gestures (1-finger orbit, 2-finger pan & pinch zoom)
+        if (ev.pointerType === 'touch') return;
 
         if (ev.button === 0) {
           // Left-drag: Orbit around the highlighted model vertex or point cloud point
@@ -1528,9 +1543,10 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
       };
 
       const canvas = renderer.domElement;
+      canvas.style.touchAction = 'none';
       canvas.addEventListener('mousedown', onMouseDown);
       canvas.addEventListener('contextmenu', onContextMenu);
-      canvas.addEventListener('wheel', onWheel, { passive: false });
+      canvas.addEventListener('wheel', onWheel, { passive: false, capture: true });
       canvas.addEventListener('pointermove', onPointerMove);
       canvas.addEventListener('pointerdown', onPointerDown);
       canvas.addEventListener('pointerup', onPointerUp);
@@ -1583,14 +1599,14 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         window.removeEventListener('terra:texture-loaded', onTextureLoaded);
         controls.removeEventListener('start', onControlStart);
         controls.removeEventListener('end', onControlEnd);
-        controls.removeEventListener('change', requestRender);
+        controls.removeEventListener('change', onControlChange);
         controls.dispose();
 
         window.clearTimeout(wheelUnlockTimer);
         endCustomDrag();
         canvas.removeEventListener('mousedown', onMouseDown);
         canvas.removeEventListener('contextmenu', onContextMenu);
-        canvas.removeEventListener('wheel', onWheel);
+        canvas.removeEventListener('wheel', onWheel, { capture: true });
         canvas.removeEventListener('pointermove', onPointerMove);
         canvas.removeEventListener('pointerdown', onPointerDown);
         canvas.removeEventListener('pointerup', onPointerUp);
