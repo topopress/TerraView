@@ -11,6 +11,7 @@ const SUPPORTED_EXTS = [
   '.tvw',
   '.terraslpk',
   '.slpk',
+  '.las',
   '.tif',
   '.tiff',
   '.jpg',
@@ -119,6 +120,7 @@ ipcMain.handle('desktop:open-files-dialog', async () => {
           'tvw',
           'terraslpk',
           'slpk',
+          'las',
           'tif',
           'tiff',
           'jpg',
@@ -137,6 +139,7 @@ ipcMain.handle('desktop:open-files-dialog', async () => {
       },
       { name: 'TerraView Project (*.tvw)', extensions: ['tvw', 'terraslpk'] },
       { name: 'Esri Scene Layer Package (*.slpk)', extensions: ['slpk'] },
+      { name: 'LiDAR Point Cloud (*.las)', extensions: ['las'] },
       { name: 'GeoTIFF DEM / RGB Orthophoto (*.tif, *.tiff)', extensions: ['tif', 'tiff'] },
       {
         name: 'Orthophoto / Drape Imagery (*.tif, *.jpg, *.jgw)',
@@ -159,7 +162,9 @@ ipcMain.handle('desktop:open-files-dialog', async () => {
         ? ['.jgw', '.jpgw', '.jpegw', '.wld', '.prj', '.JGW', '.WLD', '.PRJ']
         : ext === '.tif' || ext === '.tiff'
           ? ['.tfw', '.tifw', '.tiffw', '.wld', '.prj', '.TFW', '.WLD', '.PRJ']
-          : [];
+          : ext === '.las'
+            ? ['.prj', '.PRJ']
+            : [];
     for (const sideExt of candidates) {
       const sidePath = `${baseNoExt}${sideExt}`;
       if (!seen.has(sidePath.toLowerCase()) && fs.existsSync(sidePath)) {

@@ -9,6 +9,7 @@ import {
   localEnuToWgs84,
 } from '../geospatial/geoMath';
 import type { ParsedModelResult } from './slpkParser';
+import { DEFAULT_POINT_CLOUD_SIZE, getPointCloudDiscTexture } from './lasParser';
 
 export async function parseStandard3DModel(
   fileName: string,
@@ -65,6 +66,7 @@ export async function parseStandard3DModel(
   let triangleCount = 0;
   let vertexCount = 0;
   let textured = false;
+  let hasPointCloud = false;
 
   group.traverse((child) => {
     if ((child as THREE.Mesh).isMesh) {
@@ -82,6 +84,28 @@ export async function parseStandard3DModel(
         if ((m as THREE.MeshStandardMaterial).map) textured = true;
       }
       mesh.userData.layerName = fileName;
+    } else if ((child as THREE.Points).isPoints) {
+      const pts = child as THREE.Points;
+      hasPointCloud = true;
+      meshCount++;
+      const posAttr = pts.geometry.getAttribute('position');
+      if (posAttr) {
+        vertexCount += posAttr.count;
+      }
+      const discMap = getPointCloudDiscTexture();
+      pts.material = new THREE.PointsMaterial({
+        size: DEFAULT_POINT_CLOUD_SIZE,
+        sizeAttenuation: false,
+        vertexColors: Boolean(pts.geometry.getAttribute('color')),
+        color: pts.geometry.getAttribute('color') ? 0xffffff : 0x38bdf8,
+        map: discMap ?? undefined,
+        alphaTest: discMap ? 0.35 : 0,
+        transparent: false,
+        opacity: 1,
+        depthWrite: true,
+      });
+      pts.userData.layerName = fileName;
+      pts.userData.isPointCloud = true;
     }
   });
 
@@ -104,6 +128,7 @@ export async function parseStandard3DModel(
     opacity: 1,
     verticalOffset: 0,
     wireframe: false,
+    pointSize: hasPointCloud ? DEFAULT_POINT_CLOUD_SIZE : undefined,
     origin: { ...worldOrigin },
     spatialReference: getSpatialReferenceInfo(4326),
     bounds,

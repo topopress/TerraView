@@ -280,9 +280,9 @@ export function disposeObject3D(root: THREE.Object3D): void {
       const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
       for (const mat of mats) {
         const std = mat as THREE.MeshStandardMaterial;
-        if (std.map) std.map.dispose();
-        if (std.normalMap) std.normalMap.dispose();
-        if (std.roughnessMap) std.roughnessMap.dispose();
+        if (std.map && !std.map.userData?.__sharedTexture) std.map.dispose();
+        if (std.normalMap && !std.normalMap.userData?.__sharedTexture) std.normalMap.dispose();
+        if (std.roughnessMap && !std.roughnessMap.userData?.__sharedTexture) std.roughnessMap.dispose();
         mat.dispose();
       }
     }

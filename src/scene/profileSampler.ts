@@ -21,10 +21,10 @@ export interface Profile3DVisualResult {
   hoverMarker: THREE.Mesh;
 }
 
-function collectVisibleMeshes(root: THREE.Object3D): THREE.Mesh[] {
-  const meshes: THREE.Mesh[] = [];
+function collectVisibleMeshes(root: THREE.Object3D): THREE.Object3D[] {
+  const targets: THREE.Object3D[] = [];
   root.traverse((obj) => {
-    if ((obj as THREE.Mesh).isMesh && obj.visible) {
+    if (((obj as THREE.Mesh).isMesh || (obj as THREE.Points).isPoints) && obj.visible) {
       // Ensure all ancestor groups are also visible
       let cur: THREE.Object3D | null = obj;
       let visible = true;
@@ -36,15 +36,15 @@ function collectVisibleMeshes(root: THREE.Object3D): THREE.Mesh[] {
         cur = cur.parent;
       }
       if (visible) {
-        meshes.push(obj as THREE.Mesh);
+        targets.push(obj);
       }
     }
   });
-  return meshes;
+  return targets;
 }
 
 /**
- * Sample an accurate 3D elevation profile across visible 3D model meshes along a 2+ vertex polyline.
+ * Sample an accurate 3D elevation profile across visible 3D model meshes or point clouds along a 2+ vertex polyline.
  * All input vertices are in unexaggerated local ENU meters (x = East, y = Up, z = South).
  */
 export function sampleElevationProfile(
@@ -60,6 +60,7 @@ export function sampleElevationProfile(
 
   const exag = Math.max(0.01, verticalExaggeration);
   const visibleMeshes = collectVisibleMeshes(modelsRoot);
+  _raycaster.params.Points.threshold = 1.5;
 
   // Compute scene vertical ceiling for downward raycasting
   _bounds.makeEmpty();

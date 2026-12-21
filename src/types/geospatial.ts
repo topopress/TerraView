@@ -22,11 +22,13 @@ export interface SpatialReferenceInfo {
 export interface ModelLayerMeta {
   id: string;
   name: string;
-  format: 'slpk' | 'tif' | 'glb' | 'gltf' | 'obj';
+  format: 'slpk' | 'tif' | 'las' | 'glb' | 'gltf' | 'obj';
   visible: boolean;
   opacity: number;
   verticalOffset: number;
   wireframe: boolean;
+  /** Screen-space point size in pixels for .las / point cloud layers */
+  pointSize?: number;
   origin: GeoPoint;
   spatialReference: SpatialReferenceInfo;
   bounds: GeoBounds;

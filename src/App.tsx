@@ -28,6 +28,7 @@ import { BottomControlDock } from './components/BottomControlDock';
 import { ShareSceneModal } from './components/ShareSceneModal';
 import { parseSlpkFile } from './parsers/slpkParser';
 import { inspectTiffKind, parseDemTiffFile } from './parsers/demTiffParser';
+import { isLasFileName, parseLasPointCloudFile } from './parsers/lasParser';
 import {
   applyImageryDrapeToDem,
   attachWorldFileToImagery,
@@ -474,6 +475,28 @@ export default function App() {
                 bytes: assetBytes,
               });
               restoredModels.push(restoredMeta);
+            } else if (lower.endsWith('.las') || entry.meta.format === 'las') {
+              const { result } = await parseLasPointCloudFile(
+                entry.sourceFileName,
+                assetBytes,
+                project.worldOrigin,
+              );
+              const restoredMeta: ModelLayerMeta = {
+                ...result.meta,
+                id: entry.meta.id,
+                name: entry.meta.name,
+                visible: entry.meta.visible,
+                opacity: entry.meta.opacity,
+                verticalOffset: entry.meta.verticalOffset,
+                wireframe: false,
+                pointSize: entry.meta.pointSize ?? result.meta.pointSize,
+              };
+              modelObjectsRef.current.set(restoredMeta.id, result.group);
+              modelSourcesRef.current.set(restoredMeta.id, {
+                fileName: entry.sourceFileName,
+                bytes: assetBytes,
+              });
+              restoredModels.push(restoredMeta);
             } else {
               const parsed = await parseStandard3DModel(
                 entry.sourceFileName,
@@ -488,6 +511,7 @@ export default function App() {
                 opacity: entry.meta.opacity,
                 verticalOffset: entry.meta.verticalOffset,
                 wireframe: entry.meta.wireframe,
+                pointSize: entry.meta.pointSize ?? parsed.meta.pointSize,
                 origin: entry.meta.origin ?? parsed.meta.origin,
                 spatialReference: entry.meta.spatialReference ?? parsed.meta.spatialReference,
                 notes: entry.meta.notes ?? parsed.meta.notes,
@@ -1046,7 +1070,13 @@ export default function App() {
       const sorted = [...nonSidecarFiles].sort((a, b) => {
         const rank = (name: string) => {
           const lower = name.toLowerCase();
-          if (lower.endsWith('.slpk') || lower.endsWith('.glb') || lower.endsWith('.gltf') || lower.endsWith('.obj')) {
+          if (
+            lower.endsWith('.slpk') ||
+            lower.endsWith('.las') ||
+            lower.endsWith('.glb') ||
+            lower.endsWith('.gltf') ||
+            lower.endsWith('.obj')
+          ) {
             return 0;
           }
           if (lower.endsWith('.tif') || lower.endsWith('.tiff')) {
@@ -1156,6 +1186,22 @@ export default function App() {
               currentOrigin = kmlLayer.center;
             }
             addedKmls.push(kmlLayer);
+          } else if (isLasFileName(entry.name)) {
+            const stem = getFileStem(entry.name);
+            const matchedPrj = prjFilesByStem.get(stem) ?? singlePrjText;
+            const { result, suggestedOrigin } = await parseLasPointCloudFile(
+              entry.name,
+              entry.bytes,
+              currentOrigin,
+              matchedPrj,
+            );
+            currentOrigin = suggestedOrigin;
+            modelObjectsRef.current.set(result.meta.id, result.group);
+            modelSourcesRef.current.set(result.meta.id, {
+              fileName: entry.name,
+              bytes: entry.bytes,
+            });
+            addedModels.push(result.meta);
           } else if (
             lower.endsWith('.glb') ||
             lower.endsWith('.gltf') ||
@@ -1171,7 +1217,7 @@ export default function App() {
             addedModels.push(parsed.meta);
           } else {
             errors.push(
-              `${entry.name}: unsupported format (use .tvw, .slpk, .tif, .tiff, .jpg + .jgw, .kml, .kmz, .glb, .gltf, or .obj).`,
+              `${entry.name}: unsupported format (use .tvw, .slpk, .las, .tif, .tiff, .jpg + .jgw, .kml, .kmz, .glb, .gltf, or .obj).`,
             );
           }
         } catch (err) {
@@ -2034,7 +2080,7 @@ export default function App() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".tvw,.terraslpk,.slpk,.tif,.tiff,.jpg,.jpeg,.jgw,.jpgw,.jpegw,.tfw,.tifw,.tiffw,.wld,.prj,.kml,.kmz,.glb,.gltf,.obj"
+        accept=".tvw,.terraslpk,.slpk,.las,.tif,.tiff,.jpg,.jpeg,.jgw,.jpgw,.jpegw,.tfw,.tifw,.tiffw,.wld,.prj,.kml,.kmz,.glb,.gltf,.obj"
         onChange={handleFileInputChange}
         className="hidden"
       />
@@ -2354,7 +2400,7 @@ export default function App() {
               Drop Project Files, 3D Models, or KML/KMZ Overlays
             </div>
             <p className="text-xs text-slate-300">
-              Supports .tvw projects, .slpk scene packages, .tif / .tiff DEMs &amp; RGB orthophotos, .jpg + .jgw world files, .kml / .kmz linework, .glb, .gltf, and .obj
+              Supports .tvw projects, .slpk scene packages, .las point clouds, .tif / .tiff DEMs &amp; RGB orthophotos, .jpg + .jgw world files, .kml / .kmz linework, .glb, .gltf, and .obj
             </p>
           </div>
         )}

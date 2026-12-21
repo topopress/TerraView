@@ -848,13 +848,13 @@ export function BottomControlDock({
                   <div className="flex items-center justify-between">
                     <h3 className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
                       <Layers className="w-3.5 h-3.5 text-sky-400" />
-                      <span>3D Scene Models (.slpk, .tif DEM, .glb, .obj)</span>
+                      <span>3D Scene Models (.slpk, .las, .tif DEM, .glb, .obj)</span>
                     </h3>
                   </div>
 
                   {modelLayers.length === 0 ? (
                     <div className="py-4 px-3 rounded-lg border border-dashed border-slate-700/80 text-center text-xs text-slate-400 flex flex-col items-center gap-2">
-                      <span>No 3D models loaded. Drag &amp; drop or import an .slpk, GeoTIFF DEM (.tif/.tiff), .glb, .gltf, or .obj file.</span>
+                      <span>No 3D models loaded. Drag &amp; drop or import an .slpk, .las point cloud, GeoTIFF DEM (.tif/.tiff), .glb, .gltf, or .obj file.</span>
                       <button
                         type="button"
                         onClick={onImportClick}
@@ -902,8 +902,10 @@ export function BottomControlDock({
                               />
                               <div className="text-[11px] text-slate-400 font-mono tabular-nums truncate">
                                 {layer.format.toUpperCase()} · {layer.spatialReference.name} ·{' '}
-                                {layer.stats.triangleCount.toLocaleString()} tris ·{' '}
-                                {formatFileSize(layer.stats.fileSizeBytes)}
+                                {layer.format === 'las' || (layer.stats.triangleCount === 0 && layer.stats.vertexCount > 0)
+                                  ? `${layer.stats.vertexCount.toLocaleString()} pts`
+                                  : `${layer.stats.triangleCount.toLocaleString()} tris`}{' '}
+                                · {formatFileSize(layer.stats.fileSizeBytes)}
                               </div>
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
@@ -987,19 +989,42 @@ export function BottomControlDock({
                                 className="w-16 px-1.5 py-0.5 rounded bg-[#0d1117] border border-slate-700 text-slate-200 font-mono tabular-nums text-[11px]"
                               />
                             </label>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onUpdateModelLayer(layer.id, { wireframe: !layer.wireframe })
-                              }
-                              className={`px-2 py-0.5 rounded text-[11px] transition-colors cursor-pointer ${
-                                layer.wireframe
-                                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                                  : 'bg-slate-800/80 text-slate-300 hover:text-white'
-                              }`}
-                            >
-                              Wireframe
-                            </button>
+                            {layer.format === 'las' ||
+                            (layer.stats.triangleCount === 0 && layer.stats.vertexCount > 0) ? (
+                              <label className="flex items-center gap-1.5">
+                                <span>Pt Size</span>
+                                <input
+                                  type="range"
+                                  min={1}
+                                  max={10}
+                                  step={0.5}
+                                  value={layer.pointSize ?? 3}
+                                  onChange={(e) =>
+                                    onUpdateModelLayer(layer.id, {
+                                      pointSize: Number(e.target.value),
+                                    })
+                                  }
+                                  className="terra-slider w-16"
+                                />
+                                <span className="font-mono tabular-nums text-slate-300 w-7 text-right">
+                                  {(layer.pointSize ?? 3).toFixed(1)}
+                                </span>
+                              </label>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateModelLayer(layer.id, { wireframe: !layer.wireframe })
+                                }
+                                className={`px-2 py-0.5 rounded text-[11px] transition-colors cursor-pointer ${
+                                  layer.wireframe
+                                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                    : 'bg-slate-800/80 text-slate-300 hover:text-white'
+                                }`}
+                              >
+                                Wireframe
+                              </button>
+                            )}
                           </div>
 
                           {/* DEM Imagery Draping Controls (RGB GeoTIFF or JPG + JGW World File) */}
@@ -1421,11 +1446,11 @@ export function BottomControlDock({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-4 pt-2.5 border-t border-slate-800/70 text-xs text-slate-400">
-                  <span>Left-drag: Free Orbit &amp; Tilt</span>
+                  <span>Left-drag: Orbit on Highlighted Point</span>
                   <span className="text-slate-700" aria-hidden="true">·</span>
-                  <span>Right-drag: Pan 3D View</span>
+                  <span>Middle-drag: Pan 3D View</span>
                   <span className="text-slate-700" aria-hidden="true">·</span>
-                  <span>Mouse wheel: Zoom</span>
+                  <span>Right-drag / Wheel: Infinite Zoom to Point</span>
                   <span className="text-slate-700" aria-hidden="true">·</span>
                   <span>Key H: Toggle HUD</span>
                 </div>

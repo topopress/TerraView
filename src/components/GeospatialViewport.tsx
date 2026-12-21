@@ -124,7 +124,7 @@ interface GeospatialViewportProps {
   onGeometryDoubleClick: () => void;
 }
 
-// Reusable scratch vectors outside render loop (zero GC churn)
+// Reusable scratch vectors & quaternions outside render loop (zero GC churn)
 const _mouse = new THREE.Vector2();
 const _raycaster = new THREE.Raycaster();
 const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -133,10 +133,68 @@ const _camDir = new THREE.Vector3();
 const _box3 = new THREE.Box3();
 const _boxCenter = new THREE.Vector3();
 const _boxSize = new THREE.Vector3();
+const _vA = new THREE.Vector3();
+const _vB = new THREE.Vector3();
+const _vC = new THREE.Vector3();
+const _instMat = new THREE.Matrix4();
+const _worldUp = new THREE.Vector3(0, 1, 0);
+const _camRight = new THREE.Vector3();
+const _qYaw = new THREE.Quaternion();
+const _qPitch = new THREE.Quaternion();
+const _qTotal = new THREE.Quaternion();
+const _zoomRayDir = new THREE.Vector3();
+const _zoomVec = new THREE.Vector3();
+const _tmpAnchor = new THREE.Vector3();
+
+function createVertexReticleSprite(): THREE.Sprite {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const c = size * 0.5;
+    ctx.clearRect(0, 0, size, size);
+    // Subtle dark halo for contrast against bright terrain/models
+    ctx.beginPath();
+    ctx.arc(c, c, 21, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(13, 17, 23, 0.78)';
+    ctx.lineWidth = 6.5;
+    ctx.stroke();
+
+    // Crisp outer reticle ring (white so material.color tints cleanly)
+    ctx.beginPath();
+    ctx.arc(c, c, 21, 0, Math.PI * 2);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3.2;
+    ctx.stroke();
+
+    // Precision center dot
+    ctx.beginPath();
+    ctx.arc(c, c, 5.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    color: 0x38bdf8,
+    depthTest: false,
+    depthWrite: false,
+    transparent: true,
+    opacity: 0.95,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.visible = false;
+  sprite.renderOrder = 30;
+  return sprite;
+}
 
 /**
  * Apply visibility, opacity (0% = completely invisible with no depth/shadow ghosting),
- * and optional wireframe/anisotropy settings to a 3D model layer group.
+ * and optional wireframe/anisotropy/pointSize settings to a 3D model or point cloud layer group.
  */
 function applyModelLayerVisuals(
   obj: THREE.Object3D,
@@ -144,6 +202,7 @@ function applyModelLayerVisuals(
   opacity: number,
   wireframe?: boolean,
   maxAnisotropy?: number,
+  pointSize?: number,
 ) {
   const op = Math.max(0, Math.min(1, opacity));
   const isVisible = baseVisible && op > 0.001;
@@ -171,6 +230,20 @@ function applyModelLayerVisuals(
           std.map.anisotropy = maxAnisotropy;
         }
         std.needsUpdate = true;
+      }
+    } else if ((child as THREE.Points).isPoints) {
+      const pts = child as THREE.Points;
+      const mats = Array.isArray(pts.material) ? pts.material : [pts.material];
+      for (const mat of mats) {
+        const pMat = mat as THREE.PointsMaterial;
+        const isTransparent = op < 0.999;
+        pMat.transparent = isTransparent;
+        pMat.opacity = op;
+        pMat.depthWrite = !isTransparent;
+        if (pointSize !== undefined && Number.isFinite(pointSize)) {
+          pMat.size = Math.max(0.5, pointSize);
+        }
+        pMat.needsUpdate = true;
       }
     }
   });
@@ -306,6 +379,7 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
       clearMeasurementVisuals: () => void;
       rebuildProfileFromVertices: () => void;
       clearProfileVisuals: () => void;
+      setSceneRadius: (radius: number) => void;
       measurePoints: { local: THREE.Vector3; geo: GeoPoint }[];
     } | null>(null);
 
@@ -438,23 +512,48 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
       gridGroup.add(eastRay);
       scene.add(gridGroup);
 
-      // Interactive OrbitControls (Zoom, Rotate, Pan)
+      // Highlighted vertex / point cloud reticle marker (screen-space scaled)
+      const hoverReticle = createVertexReticleSprite();
+      scene.add(hoverReticle);
+
+      // Interactive OrbitControls (Middle-drag Pan; Left-drag Pivot Orbit & Wheel/Right-drag Infinite Zoom handled below)
       const controls = new OrbitControls(camera, renderer.domElement);
       controls.target.set(6, 4, -18);
       controls.enableDamping = !isSoftwareGl;
       controls.dampingFactor = 0.075;
-      controls.enableZoom = true;
-      controls.enableRotate = true;
+      controls.enableZoom = false;
+      controls.enableRotate = false;
       controls.enablePan = true;
       controls.screenSpacePanning = true;
-      controls.minDistance = 0.5;
-      controls.maxDistance = 6500;
+      controls.minDistance = 0.0001;
+      controls.maxDistance = 500000;
       controls.minPolarAngle = 0.02;
       controls.maxPolarAngle = Math.PI - 0.02;
       controls.zoomSpeed = 1.15;
       controls.rotateSpeed = 0.85;
       controls.panSpeed = 1.0;
+      controls.mouseButtons = {
+        LEFT: null as unknown as THREE.MOUSE,
+        MIDDLE: THREE.MOUSE.PAN,
+        RIGHT: null as unknown as THREE.MOUSE,
+      };
       controls.update();
+
+      // Track scene scale & dynamic frustum calibration for infinite close-up zoom
+      let currentSceneRadius = 150;
+      const updateDynamicNearPlane = (refDist: number) => {
+        const safeDist = Math.max(0.005, refDist);
+        const desiredNear = THREE.MathUtils.clamp(safeDist * 0.015, 0.001, 12);
+        const desiredFar = Math.max(25000, currentSceneRadius * 45, safeDist * 40);
+        if (
+          Math.abs(desiredNear - camera.near) / Math.max(0.0005, camera.near) > 0.12 ||
+          Math.abs(desiredFar - camera.far) / Math.max(1, camera.far) > 0.25
+        ) {
+          camera.near = desiredNear;
+          camera.far = desiredFar;
+          camera.updateProjectionMatrix();
+        }
+      };
 
       // Transition state for smoothly damped camera presets
       let transitionActive = false;
@@ -576,6 +675,18 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
           // Scale all 3D geometry & profile point labels dynamically with camera zoom level
           updateZoomScaledLabels(geometryRoot, camera, resolution.y);
           updateZoomScaledLabels(profileAnnotationsRoot, camera, resolution.y);
+
+          // Scale vertex/point cloud highlight reticle to a crisp ~16px on screen at any zoom distance
+          if (hoverReticle.visible) {
+            const safeH = Math.max(240, resolution.y);
+            const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5);
+            const reticleDist = Math.max(0.004, camera.position.distanceTo(hoverReticle.position));
+            const reticleWorldSize = Math.max(
+              0.001,
+              (16 * 2 * reticleDist * tanHalfFov) / safeH,
+            );
+            hoverReticle.scale.set(reticleWorldSize, reticleWorldSize, 1);
+          }
 
           renderer.render(scene, camera);
           reportAzimuth();
@@ -791,69 +902,514 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         clearMeasurementVisuals,
         rebuildProfileFromVertices,
         clearProfileVisuals,
+        setSceneRadius: (radius: number) => {
+          currentSceneRadius = Math.max(15, radius);
+        },
         measurePoints,
       };
 
-      // Throttled pointer raycast for live WGS84 cursor telemetry
+      // Vertex / point cloud hover picking + infinite cursor-anchored zoom + pivot orbit state
       let lastRaycastMs = 0;
       let pointerDownPos = { x: 0, y: 0 };
+      let lastHoverClientPos = { x: -9999, y: -9999 };
+      let highlightedVertex: THREE.Vector3 | null = null;
+      let lastHoverLabel: string | undefined;
+
+      // Active left-drag pivot orbit state
+      let isLeftOrbiting = false;
+      let hasOrbitDragged = false;
+      let lastOrbitPointer = { x: 0, y: 0 };
+      const activeOrbitPivot = new THREE.Vector3();
+
+      // Active right-drag infinite zoom state
+      let isRightZooming = false;
+      let lastRightZoomY = 0;
+      const activeZoomAnchor = new THREE.Vector3();
+      const activeZoomRayDir = new THREE.Vector3();
+      let activeZoomHasModelAnchor = false;
+
+      const isObjectVisibleInHierarchy = (obj: THREE.Object3D): boolean => {
+        let cur: THREE.Object3D | null = obj;
+        while (cur) {
+          if (!cur.visible) return false;
+          cur = cur.parent;
+        }
+        return true;
+      };
+
+      const computeCursorRayDir = (clientX: number, clientY: number, out: THREE.Vector3): boolean => {
+        const rect = renderer.domElement.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        _mouse.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+        _mouse.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+        _raycaster.setFromCamera(_mouse, camera);
+        out.copy(_raycaster.ray.direction).normalize();
+        return true;
+      };
+
+      const extractNearestMeshVertex = (hit: THREE.Intersection): THREE.Vector3 => {
+        const mesh = hit.object as THREE.Mesh;
+        const posAttr = mesh.geometry?.getAttribute('position');
+        const face = hit.face;
+        if (!posAttr || !face) {
+          return hit.point.clone();
+        }
+        _vA.fromBufferAttribute(posAttr, face.a);
+        _vB.fromBufferAttribute(posAttr, face.b);
+        _vC.fromBufferAttribute(posAttr, face.c);
+
+        if ((mesh as THREE.InstancedMesh).isInstancedMesh && hit.instanceId !== undefined) {
+          (mesh as THREE.InstancedMesh).getMatrixAt(hit.instanceId, _instMat);
+          _vA.applyMatrix4(_instMat);
+          _vB.applyMatrix4(_instMat);
+          _vC.applyMatrix4(_instMat);
+        }
+
+        _vA.applyMatrix4(mesh.matrixWorld);
+        _vB.applyMatrix4(mesh.matrixWorld);
+        _vC.applyMatrix4(mesh.matrixWorld);
+
+        const dA = _vA.distanceToSquared(hit.point);
+        const dB = _vB.distanceToSquared(hit.point);
+        const dC = _vC.distanceToSquared(hit.point);
+        if (dA <= dB && dA <= dC) return _vA.clone();
+        if (dB <= dC) return _vB.clone();
+        return _vC.clone();
+      };
+
+      const extractPointCloudVertex = (hit: THREE.Intersection): THREE.Vector3 => {
+        const pts = hit.object as THREE.Points;
+        const posAttr = pts.geometry?.getAttribute('position');
+        if (posAttr && hit.index !== undefined && hit.index < posAttr.count) {
+          _vA.fromBufferAttribute(posAttr, hit.index).applyMatrix4(pts.matrixWorld);
+          return _vA.clone();
+        }
+        return hit.point.clone();
+      };
 
       const raycastAtClientPos = (
         clientX: number,
         clientY: number,
-      ): { point: THREE.Vector3; label?: string } | null => {
+      ): {
+        point: THREE.Vector3;
+        vertexPoint: THREE.Vector3 | null;
+        isModelHit: boolean;
+        isPointCloud: boolean;
+        label?: string;
+      } | null => {
         const rect = renderer.domElement.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return null;
         _mouse.x = ((clientX - rect.left) / rect.width) * 2 - 1;
         _mouse.y = -((clientY - rect.top) / rect.height) * 2 + 1;
         _raycaster.setFromCamera(_mouse, camera);
 
-        const hits = _raycaster.intersectObjects(modelsRoot.children, true);
-        for (const hit of hits) {
-          if (hit.object.visible) {
-            return {
-              point: hit.point.clone(),
-              label: (hit.object.userData.layerName as string) || hit.object.name || undefined,
-            };
+        // Adaptive screen-space threshold for point clouds (~9px pick radius at any zoom distance)
+        const refDist = Math.max(
+          0.02,
+          highlightedVertex
+            ? Math.min(
+                camera.position.distanceTo(highlightedVertex),
+                camera.position.distanceTo(controls.target),
+              )
+            : camera.position.distanceTo(controls.target),
+        );
+        const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5);
+        const worldPerPx = (2 * refDist * tanHalfFov) / Math.max(240, rect.height);
+        _raycaster.params.Points.threshold = Math.max(0.002, worldPerPx * 9.5);
+
+        let hits = _raycaster.intersectObjects(modelsRoot.children, true);
+
+        // If no hit and a point cloud is farther away than current target distance, widen threshold once
+        if (hits.length === 0) {
+          let maxCloudDist = 0;
+          modelsRoot.traverse((child) => {
+            if ((child as THREE.Points).isPoints && isObjectVisibleInHierarchy(child)) {
+              const sphere = (child as THREE.Points).geometry.boundingSphere;
+              if (sphere) {
+                _vA.copy(sphere.center).applyMatrix4(child.matrixWorld);
+                const d = camera.position.distanceTo(_vA);
+                if (d > maxCloudDist) maxCloudDist = d;
+              }
+            }
+          });
+          if (maxCloudDist > refDist * 1.4) {
+            const farWorldPerPx = (2 * maxCloudDist * tanHalfFov) / Math.max(240, rect.height);
+            _raycaster.params.Points.threshold = Math.max(0.005, farWorldPerPx * 10.5);
+            hits = _raycaster.intersectObjects(modelsRoot.children, true);
           }
+        }
+
+        // Filter to truly visible mesh/point hits
+        const visibleHits: THREE.Intersection[] = [];
+        for (const hit of hits) {
+          if (isObjectVisibleInHierarchy(hit.object)) {
+            visibleHits.push(hit);
+          }
+        }
+
+        if (visibleHits.length > 0) {
+          let chosen = visibleHits[0];
+
+          // When hitting a dense point cloud, prefer the point visually closest to the cursor ray
+          // among hits near the frontmost surface layer so targeting feels razor-sharp.
+          if ((chosen.object as THREE.Points).isPoints) {
+            const frontDist = chosen.distance;
+            const depthWindow = Math.max(0.03, frontDist * 0.045);
+            let bestScore = (chosen.distanceToRay ?? 0) / Math.max(1e-4, chosen.distance);
+            for (let i = 1; i < visibleHits.length; i++) {
+              const cand = visibleHits[i];
+              if (cand.distance > frontDist + depthWindow) break;
+              if (!(cand.object as THREE.Points).isPoints) continue;
+              const score = (cand.distanceToRay ?? 0) / Math.max(1e-4, cand.distance);
+              if (score < bestScore) {
+                bestScore = score;
+                chosen = cand;
+              }
+            }
+          }
+
+          const isPointCloud = Boolean((chosen.object as THREE.Points).isPoints);
+          const vertexPoint = isPointCloud
+            ? extractPointCloudVertex(chosen)
+            : extractNearestMeshVertex(chosen);
+
+          return {
+            point: isPointCloud ? vertexPoint.clone() : chosen.point.clone(),
+            vertexPoint,
+            isModelHit: true,
+            isPointCloud,
+            label: (chosen.object.userData.layerName as string) || chosen.object.name || undefined,
+          };
         }
 
         if (_raycaster.ray.intersectPlane(_groundPlane, _planeHit)) {
           if (_planeHit.lengthSq() < 25_000_000) {
-            return { point: _planeHit.clone(), label: 'Datum Plane' };
+            return {
+              point: _planeHit.clone(),
+              vertexPoint: null,
+              isModelHit: false,
+              isPointCloud: false,
+              label: 'Datum Plane',
+            };
           }
         }
         return null;
       };
 
+      const setReticleState = (pos: THREE.Vector3 | null, locked: boolean) => {
+        if (!pos) {
+          if (hoverReticle.visible) {
+            hoverReticle.visible = false;
+            requestRender();
+          }
+          return;
+        }
+        hoverReticle.position.copy(pos);
+        (hoverReticle.material as THREE.SpriteMaterial).color.setHex(locked ? 0xfbbf24 : 0x38bdf8);
+        hoverReticle.visible = true;
+        requestRender();
+      };
+
+      /**
+       * Infinite cursor-anchored zoom around a highlighted model vertex / point cloud point.
+       * Uses exact homothety around `anchor` so the targeted vertex stays pinned under the mouse cursor,
+       * dynamically shrinks camera.near down to millimeter precision, and transitions seamlessly into
+       * forward fly-through if the user continues zooming in past the point so zoom never stalls.
+       */
+      const applyInfiniteZoom = (
+        step: number,
+        anchor: THREE.Vector3,
+        rayDir: THREE.Vector3,
+      ) => {
+        if (Math.abs(step) < 1e-5) return;
+        transitionActive = false;
+
+        const dAnchor = camera.position.distanceTo(anchor);
+        const factor = Math.pow(0.84, step);
+
+        if (step > 0) {
+          // Zooming IN
+          if (dAnchor > 0.04) {
+            // Pure cursor-anchored zoom toward highlighted vertex/point
+            camera.position.sub(anchor).multiplyScalar(factor).add(anchor);
+            controls.target.sub(anchor).multiplyScalar(factor).add(anchor);
+          } else {
+            // Infinite fly-through once right at the point (never hits a brick wall!)
+            const flyDist = Math.max(0.02, Math.min(2.5, currentSceneRadius * 0.0012)) * step;
+            _zoomVec.copy(rayDir).multiplyScalar(flyDist);
+            camera.position.add(_zoomVec);
+            controls.target.add(_zoomVec);
+            anchor.add(_zoomVec);
+          }
+        } else {
+          // Zooming OUT
+          if (dAnchor < 0.05) {
+            const retreatDist = Math.max(0.06, Math.min(3.0, currentSceneRadius * 0.0018)) * -step;
+            _zoomVec.copy(rayDir).multiplyScalar(-retreatDist);
+            camera.position.add(_zoomVec);
+          } else {
+            camera.position.sub(anchor).multiplyScalar(factor).add(anchor);
+            controls.target.sub(anchor).multiplyScalar(factor).add(anchor);
+          }
+        }
+
+        // Prevent controls.target from collapsing onto camera.position (keeps OrbitControls direction valid)
+        const targetDist = camera.position.distanceTo(controls.target);
+        if (targetDist < 0.015) {
+          camera.getWorldDirection(_camDir);
+          controls.target.copy(camera.position).addScaledVector(_camDir, 0.15);
+        }
+
+        const nextRefDist = Math.min(
+          camera.position.distanceTo(anchor),
+          camera.position.distanceTo(controls.target),
+        );
+        updateDynamicNearPlane(Math.max(0.005, nextRefDist));
+        camera.lookAt(controls.target);
+        camera.updateMatrixWorld();
+        requestRender();
+      };
+
+      let wheelUnlockTimer = 0;
+
+      const onWheel = (ev: WheelEvent) => {
+        if (!controls.enabled) return;
+        ev.preventDefault();
+
+        const hasRay = computeCursorRayDir(ev.clientX, ev.clientY, _zoomRayDir);
+        if (!hasRay) return;
+
+        // Refresh highlighted vertex/point if cursor moved since last hover pick
+        const moved = Math.hypot(
+          ev.clientX - lastHoverClientPos.x,
+          ev.clientY - lastHoverClientPos.y,
+        );
+        if (moved > 3 || !highlightedVertex) {
+          const hit = raycastAtClientPos(ev.clientX, ev.clientY);
+          lastHoverClientPos = { x: ev.clientX, y: ev.clientY };
+          highlightedVertex = hit?.vertexPoint ? hit.vertexPoint.clone() : null;
+          lastHoverLabel = hit?.label;
+          setReticleState(highlightedVertex, Boolean(highlightedVertex));
+        } else if (highlightedVertex) {
+          setReticleState(highlightedVertex, true);
+        }
+
+        // Normalize wheel delta cleanly across standard mice & smooth trackpads
+        const absY = Math.abs(ev.deltaY);
+        const normStep = ev.deltaMode === 1 ? absY * 0.35 : absY / 100;
+        const step = -Math.sign(ev.deltaY) * Math.min(1.6, Math.max(0.16, normStep));
+
+        if (highlightedVertex) {
+          _tmpAnchor.copy(highlightedVertex);
+          applyInfiniteZoom(step, _tmpAnchor, _zoomRayDir);
+        } else {
+          // Virtual anchor along cursor ray when scrolling over empty space
+          const fallbackDist = Math.max(1.0, camera.position.distanceTo(controls.target));
+          _tmpAnchor.copy(camera.position).addScaledVector(_zoomRayDir, fallbackDist);
+          applyInfiniteZoom(step, _tmpAnchor, _zoomRayDir);
+        }
+
+        window.clearTimeout(wheelUnlockTimer);
+        wheelUnlockTimer = window.setTimeout(() => {
+          if (!isLeftOrbiting && !isRightZooming && highlightedVertex) {
+            setReticleState(highlightedVertex, false);
+          }
+        }, 320);
+      };
+
+      const onWindowPointerMove = (ev: PointerEvent) => {
+        if (isLeftOrbiting && controls.enabled) {
+          const totalMoved = Math.hypot(
+            ev.clientX - pointerDownPos.x,
+            ev.clientY - pointerDownPos.y,
+          );
+          if (!hasOrbitDragged && totalMoved < 3) {
+            return;
+          }
+          hasOrbitDragged = true;
+
+          const dx = ev.clientX - lastOrbitPointer.x;
+          const dy = ev.clientY - lastOrbitPointer.y;
+          lastOrbitPointer = { x: ev.clientX, y: ev.clientY };
+
+          if (dx === 0 && dy === 0) return;
+
+          const h = Math.max(200, renderer.domElement.clientHeight);
+          const yaw = -(2 * Math.PI * dx * controls.rotateSpeed) / h;
+          const pitch = -(2 * Math.PI * dy * controls.rotateSpeed) / h;
+
+          // Clamp pitch against polar limits so camera never flips upside-down
+          _camDir.subVectors(controls.target, camera.position).normalize();
+          const currPolar = Math.acos(THREE.MathUtils.clamp(-_camDir.y, -1, 1));
+          const nextPolar = THREE.MathUtils.clamp(
+            currPolar + pitch,
+            controls.minPolarAngle,
+            controls.maxPolarAngle,
+          );
+          const clampedPitch = nextPolar - currPolar;
+
+          _camRight.setFromMatrixColumn(camera.matrixWorld, 0).normalize();
+          _qYaw.setFromAxisAngle(_worldUp, yaw);
+          _qPitch.setFromAxisAngle(_camRight, clampedPitch);
+          _qTotal.multiplyQuaternions(_qYaw, _qPitch);
+
+          // Rotate BOTH camera.position and controls.target rigidly around activeOrbitPivot
+          // -> zero camera jump on start, and the highlighted vertex/point stays nailed as the orbit pivot!
+          camera.position.sub(activeOrbitPivot).applyQuaternion(_qTotal).add(activeOrbitPivot);
+          controls.target.sub(activeOrbitPivot).applyQuaternion(_qTotal).add(activeOrbitPivot);
+          camera.up.set(0, 1, 0);
+          camera.lookAt(controls.target);
+          camera.updateMatrixWorld();
+
+          updateDynamicNearPlane(camera.position.distanceTo(activeOrbitPivot));
+          requestRender();
+          return;
+        }
+
+        if (isRightZooming && controls.enabled) {
+          const dy = ev.clientY - lastRightZoomY;
+          lastRightZoomY = ev.clientY;
+          if (dy === 0) return;
+          // Drag UP zooms IN, drag DOWN zooms OUT (matches standard 3D viewport convention)
+          const step = -dy / 48;
+          applyInfiniteZoom(step, activeZoomAnchor, activeZoomRayDir);
+        }
+      };
+
+      const endCustomDrag = () => {
+        if (isLeftOrbiting || isRightZooming) {
+          isLeftOrbiting = false;
+          isRightZooming = false;
+          isUserDragging = false;
+          window.removeEventListener('pointermove', onWindowPointerMove);
+          window.removeEventListener('pointerup', onWindowPointerUp);
+          window.removeEventListener('pointercancel', onWindowPointerUp);
+          // Restore reticle back to hover cyan color
+          if (highlightedVertex) {
+            setReticleState(highlightedVertex, false);
+          } else {
+            setReticleState(null, false);
+          }
+          if (autoOrbitRef.current) {
+            lastFrameTime = performance.now();
+            requestRender();
+          }
+        }
+      };
+
+      const onWindowPointerUp = () => {
+        endCustomDrag();
+      };
+
       const onPointerMove = (ev: PointerEvent) => {
+        // Skip expensive hover raycasting during active camera drags
+        if (isLeftOrbiting || isRightZooming || isUserDragging) return;
+
         const now = performance.now();
-        if (now - lastRaycastMs < 45) return;
+        if (now - lastRaycastMs < 32) return;
         lastRaycastMs = now;
 
         const hit = raycastAtClientPos(ev.clientX, ev.clientY);
+        lastHoverClientPos = { x: ev.clientX, y: ev.clientY };
+
         if (!hit) {
+          highlightedVertex = null;
+          lastHoverLabel = undefined;
+          setReticleState(null, false);
           callbacksRef.current.onCursorGeoChange(null);
           return;
         }
+
+        highlightedVertex = hit.vertexPoint ? hit.vertexPoint.clone() : null;
+        lastHoverLabel = hit.label;
+        setReticleState(highlightedVertex, false);
+
         const exag = Math.max(0.01, verticalExagRef.current);
-        const unexagY = hit.point.y / exag;
+        const telemetryPt = hit.vertexPoint ?? hit.point;
+        const unexagY = telemetryPt.y / exag;
         const geo = localEnuToWgs84(
-          { x: hit.point.x, y: unexagY, z: hit.point.z },
+          { x: telemetryPt.x, y: unexagY, z: telemetryPt.z },
           worldOriginRef.current,
         );
         callbacksRef.current.onCursorGeoChange({
           lat: geo.lat,
           lon: geo.lon,
           alt: geo.alt,
-          east: hit.point.x,
-          north: -hit.point.z,
-          hitLabel: hit.label,
+          east: telemetryPt.x,
+          north: -telemetryPt.z,
+          hitLabel: lastHoverLabel,
         });
       };
 
       const onPointerDown = (ev: PointerEvent) => {
         pointerDownPos = { x: ev.clientX, y: ev.clientY };
+        if (!controls.enabled) return;
+
+        if (ev.button === 0) {
+          // Left-drag: Orbit around the highlighted model vertex or point cloud point
+          const moved = Math.hypot(
+            ev.clientX - lastHoverClientPos.x,
+            ev.clientY - lastHoverClientPos.y,
+          );
+          if (moved > 3 || !highlightedVertex) {
+            const hit = raycastAtClientPos(ev.clientX, ev.clientY);
+            lastHoverClientPos = { x: ev.clientX, y: ev.clientY };
+            highlightedVertex = hit?.vertexPoint ? hit.vertexPoint.clone() : null;
+            lastHoverLabel = hit?.label;
+          }
+
+          if (highlightedVertex) {
+            activeOrbitPivot.copy(highlightedVertex);
+            setReticleState(activeOrbitPivot, true);
+          } else {
+            activeOrbitPivot.copy(controls.target);
+          }
+
+          isLeftOrbiting = true;
+          hasOrbitDragged = false;
+          isUserDragging = true;
+          transitionActive = false;
+          lastOrbitPointer = { x: ev.clientX, y: ev.clientY };
+          window.addEventListener('pointermove', onWindowPointerMove);
+          window.addEventListener('pointerup', onWindowPointerUp);
+          window.addEventListener('pointercancel', onWindowPointerUp);
+        } else if (ev.button === 2) {
+          // Right-drag: Infinite zoom centered on highlighted vertex / point cloud point
+          const hasRay = computeCursorRayDir(ev.clientX, ev.clientY, activeZoomRayDir);
+          if (!hasRay) return;
+
+          const moved = Math.hypot(
+            ev.clientX - lastHoverClientPos.x,
+            ev.clientY - lastHoverClientPos.y,
+          );
+          if (moved > 3 || !highlightedVertex) {
+            const hit = raycastAtClientPos(ev.clientX, ev.clientY);
+            lastHoverClientPos = { x: ev.clientX, y: ev.clientY };
+            highlightedVertex = hit?.vertexPoint ? hit.vertexPoint.clone() : null;
+            lastHoverLabel = hit?.label;
+          }
+
+          if (highlightedVertex) {
+            activeZoomAnchor.copy(highlightedVertex);
+            activeZoomHasModelAnchor = true;
+            setReticleState(activeZoomAnchor, true);
+          } else {
+            const fallbackDist = Math.max(1.0, camera.position.distanceTo(controls.target));
+            activeZoomAnchor.copy(camera.position).addScaledVector(activeZoomRayDir, fallbackDist);
+            activeZoomHasModelAnchor = false;
+          }
+
+          isRightZooming = true;
+          isUserDragging = true;
+          transitionActive = false;
+          lastRightZoomY = ev.clientY;
+          window.addEventListener('pointermove', onWindowPointerMove);
+          window.addEventListener('pointerup', onWindowPointerUp);
+          window.addEventListener('pointercancel', onWindowPointerUp);
+          if (activeZoomHasModelAnchor) {
+            requestRender();
+          }
+        }
       };
 
       const onPointerUp = (ev: PointerEvent) => {
@@ -873,16 +1429,17 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         const hit = raycastAtClientPos(ev.clientX, ev.clientY);
         if (!hit) return;
 
+        const clickPt = hit.isPointCloud && hit.vertexPoint ? hit.vertexPoint : hit.point;
         const exag = Math.max(0.01, verticalExagRef.current);
 
         if (geometryDrawToolRef.current !== 'none') {
-          const unexagY = hit.point.y / exag;
+          const unexagY = clickPt.y / exag;
           const geo = localEnuToWgs84(
-            { x: hit.point.x, y: unexagY, z: hit.point.z },
+            { x: clickPt.x, y: unexagY, z: clickPt.z },
             worldOriginRef.current,
           );
           callbacksRef.current.onGeometryCanvasClick({
-            local: [hit.point.x, unexagY, hit.point.z],
+            local: [clickPt.x, unexagY, clickPt.z],
             geo,
           });
           return;
@@ -890,7 +1447,7 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
 
         if (profilePointModeRef.current) {
           const samples = engineRef.current?.profileSamples ?? [];
-          const snapped = findNearestProfileSample(samples, hit.point.x, hit.point.z);
+          const snapped = findNearestProfileSample(samples, clickPt.x, clickPt.z);
           if (snapped) {
             callbacksRef.current.onPlaceProfilePoint(snapped);
           }
@@ -898,20 +1455,20 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         }
 
         if (profileDrawModeRef.current) {
-          profileVertices.push(new THREE.Vector3(hit.point.x, hit.point.y / exag, hit.point.z));
+          profileVertices.push(new THREE.Vector3(clickPt.x, clickPt.y / exag, clickPt.z));
           rebuildProfileFromVertices();
           return;
         }
 
         const geo = localEnuToWgs84(
-          { x: hit.point.x, y: hit.point.y / exag, z: hit.point.z },
+          { x: clickPt.x, y: clickPt.y / exag, z: clickPt.z },
           worldOriginRef.current,
         );
 
         if (measurePoints.length >= 2) {
           measurePoints.length = 0;
         }
-        measurePoints.push({ local: hit.point.clone(), geo });
+        measurePoints.push({ local: clickPt.clone(), geo });
         renderMeasurementVisuals();
 
         if (measurePoints.length === 1) {
@@ -937,6 +1494,10 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
       };
 
       const onPointerLeave = () => {
+        if (!isLeftOrbiting && !isRightZooming) {
+          highlightedVertex = null;
+          setReticleState(null, false);
+        }
         callbacksRef.current.onCursorGeoChange(null);
       };
 
@@ -955,7 +1516,21 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         }
       };
 
+      const onMouseDown = (ev: MouseEvent) => {
+        // Prevent Windows/Linux browser middle-click autoscroll indicator when panning
+        if (ev.button === 1) {
+          ev.preventDefault();
+        }
+      };
+
+      const onContextMenu = (ev: MouseEvent) => {
+        ev.preventDefault();
+      };
+
       const canvas = renderer.domElement;
+      canvas.addEventListener('mousedown', onMouseDown);
+      canvas.addEventListener('contextmenu', onContextMenu);
+      canvas.addEventListener('wheel', onWheel, { passive: false });
       canvas.addEventListener('pointermove', onPointerMove);
       canvas.addEventListener('pointerdown', onPointerDown);
       canvas.addEventListener('pointerup', onPointerUp);
@@ -1011,6 +1586,11 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         controls.removeEventListener('change', requestRender);
         controls.dispose();
 
+        window.clearTimeout(wheelUnlockTimer);
+        endCustomDrag();
+        canvas.removeEventListener('mousedown', onMouseDown);
+        canvas.removeEventListener('contextmenu', onContextMenu);
+        canvas.removeEventListener('wheel', onWheel);
         canvas.removeEventListener('pointermove', onPointerMove);
         canvas.removeEventListener('pointerdown', onPointerDown);
         canvas.removeEventListener('pointerup', onPointerUp);
@@ -1019,6 +1599,7 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         canvas.removeEventListener('webglcontextlost', onContextLost);
         canvas.removeEventListener('webglcontextrestored', onContextRestored);
 
+        disposeObject3D(hoverReticle);
         disposeObject3D(kmlRoot);
         disposeObject3D(measureRoot);
         disposeObject3D(geometryRoot);
@@ -1058,7 +1639,7 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         obj.userData.__layerId = meta.id;
         obj.name = meta.name;
         obj.traverse((child) => {
-          if ((child as THREE.Mesh).isMesh) {
+          if ((child as THREE.Mesh).isMesh || (child as THREE.Points).isPoints) {
             child.userData.layerName = meta.name;
           }
         });
@@ -1076,6 +1657,7 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
           meta.opacity,
           meta.wireframe,
           engine.renderer.capabilities.getMaxAnisotropy(),
+          meta.pointSize,
         );
       }
 
@@ -1194,7 +1776,7 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
       if (geometryFeatures.length > 0 || draftGeometryVertices.length > 0) {
         _box3.makeEmpty();
         engine.modelsRoot.traverse((child) => {
-          if ((child as THREE.Mesh).isMesh && child.visible) {
+          if (((child as THREE.Mesh).isMesh || (child as THREE.Points).isPoints) && child.visible) {
             _box3.expandByObject(child);
           }
         });
@@ -1233,7 +1815,7 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         if (!engine) return { center: new THREE.Vector3(), radius: 120 };
         _box3.makeEmpty();
         engine.modelsRoot.traverse((child) => {
-          if ((child as THREE.Mesh).isMesh && child.visible) {
+          if (((child as THREE.Mesh).isMesh || (child as THREE.Points).isPoints) && child.visible) {
             _box3.expandByObject(child);
           }
         });
@@ -1255,11 +1837,12 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
         const engine = engineRef.current;
         if (!engine) return;
         const safeRadius = Math.max(15, radius);
-        engine.camera.near = Math.max(0.1, Math.min(15, safeRadius * 0.0015));
-        engine.camera.far = Math.max(25000, safeRadius * 35);
+        engine.setSceneRadius(safeRadius);
+        engine.camera.near = Math.max(0.01, Math.min(8, safeRadius * 0.0005));
+        engine.camera.far = Math.max(25000, safeRadius * 45);
         engine.camera.updateProjectionMatrix();
-        engine.controls.minDistance = Math.max(0.5, Math.min(10, safeRadius * 0.015));
-        engine.controls.maxDistance = Math.max(8000, safeRadius * 14);
+        engine.controls.minDistance = 0.0001;
+        engine.controls.maxDistance = Math.max(500000, safeRadius * 50);
         if (engine.scene.fog instanceof THREE.FogExp2) {
           engine.scene.fog.density = Math.min(0.00115, 0.32 / Math.max(safeRadius * 2.5, 280));
         }
@@ -1323,12 +1906,24 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
           const engine = engineRef.current;
           if (!engine) return;
           const offset = engine.camera.position.clone().sub(engine.controls.target);
-          const nextDist = THREE.MathUtils.clamp(
-            offset.length() * factor,
-            engine.controls.minDistance,
-            engine.controls.maxDistance,
-          );
+          const dist = offset.length();
+          if (factor < 1 && dist <= 0.15) {
+            // Infinite zoom-in fly-through for HUD '+' button as well
+            const forward = engine.controls.target
+              .clone()
+              .sub(engine.camera.position)
+              .normalize();
+            const advance = Math.max(0.1, dist * (1 - factor));
+            engine.startCameraTransition(
+              engine.camera.position.clone().addScaledVector(forward, advance),
+              engine.controls.target.clone().addScaledVector(forward, advance),
+            );
+            return;
+          }
+          const nextDist = Math.max(0.005, dist * factor);
           offset.setLength(nextDist);
+          engine.camera.near = THREE.MathUtils.clamp(nextDist * 0.015, 0.001, 12);
+          engine.camera.updateProjectionMatrix();
           engine.startCameraTransition(
             engine.controls.target.clone().add(offset),
             engine.controls.target.clone(),
@@ -1411,7 +2006,7 @@ export const GeospatialViewport = forwardRef<GeospatialViewportHandle, Geospatia
           const { center } = getSceneBounds();
           _box3.makeEmpty();
           engine.modelsRoot.traverse((child) => {
-            if ((child as THREE.Mesh).isMesh && child.visible) {
+            if (((child as THREE.Mesh).isMesh || (child as THREE.Points).isPoints) && child.visible) {
               _box3.expandByObject(child);
             }
           });

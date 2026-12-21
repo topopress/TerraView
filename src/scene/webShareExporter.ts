@@ -188,6 +188,31 @@ function cloneModelForWebExport(
 
   try {
     sourceGroup.traverse((child) => {
+      if ((child as THREE.Points).isPoints) {
+        const srcPts = child as THREE.Points;
+        const srcGeom = srcPts.geometry as THREE.BufferGeometry;
+        if (!srcGeom || !srcGeom.getAttribute('position')) return;
+
+        const clonedGeom = srcGeom.clone();
+        const relMatrix = new THREE.Matrix4().multiplyMatrices(invRoot, srcPts.matrixWorld);
+        if (!relMatrix.equals(new THREE.Matrix4())) {
+          clonedGeom.applyMatrix4(relMatrix);
+        }
+        disposables.geometries.push(clonedGeom);
+
+        const ptsMat = new THREE.PointsMaterial({
+          size: 3.0,
+          sizeAttenuation: false,
+          vertexColors: Boolean(clonedGeom.getAttribute('color')),
+        });
+        disposables.materials.push(ptsMat);
+
+        const exportPts = new THREE.Points(clonedGeom, ptsMat);
+        exportPts.name = srcPts.name || 'point_cloud';
+        exportGroup.add(exportPts);
+        return;
+      }
+
       if (!(child as THREE.Mesh).isMesh) return;
       const srcMesh = child as THREE.Mesh;
       const srcGeom = srcMesh.geometry as THREE.BufferGeometry;
